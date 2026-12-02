@@ -277,9 +277,16 @@ const normalizeTask = (task) => {
       : step?.action?.action;
     return String(action || '').toLowerCase() === 'extract';
   });
-  const extracted_data = hasExtractionStep
-    ? (directResults.length ? directResults : stepResults)
-    : [];
+  const finalOutputRows =
+    Array.isArray(task.plan_metadata?.final_output?.rows) &&
+    task.plan_metadata.final_output.rows.length > 0
+      ? task.plan_metadata.final_output.rows
+      : null;
+  const extracted_data = finalOutputRows
+    ? finalOutputRows
+    : hasExtractionStep
+      ? (directResults.length ? directResults : stepResults)
+      : [];
   return {
     ...task,
     steps,
@@ -703,8 +710,21 @@ function downloadCSV(rows, filename = 'extracted-data.csv') {
 function parseExtractedData(data) {
   if (!data) return { type: 'empty', raw: null };
 
+  const containerKeys = new Set([
+    'page_title', 'title', 'url', 'canonical_url', 'headings', 'paragraphs',
+    'links', 'metadata', 'page_metadata', 'text', 'content', 'images',
+    'products', 'search_results', 'extracted_at', 'emails', 'tables',
+    'articles', 'results', 'items', 'listings', 'records', 'rows',
+    'bullet_points', 'opened_email',
+  ]);
   let raw = data;
-  if (Array.isArray(raw) && raw.length === 1 && typeof raw[0] === 'object' && raw[0] !== null) {
+  if (
+    Array.isArray(raw) &&
+    raw.length === 1 &&
+    typeof raw[0] === 'object' &&
+    raw[0] !== null &&
+    Object.keys(raw[0]).some((k) => containerKeys.has(k.toLowerCase()))
+  ) {
     raw = raw[0];
   }
 
@@ -747,7 +767,34 @@ function parseExtractedData(data) {
     return { type: 'list', items: raw, raw: data };
   }
 
-  // 3. Objects are displayed as labelled fields. Nested arrays/objects are
+  // 3. Objects with structured `emails` rows promote emails into a top-level
+  // table section instead of burying them inside generic page metadata cards.
+  if (Array.isArray(raw.emails) && raw.emails.length > 0) {
+    const sections = [{ title: 'Emails', rows: raw.emails }];
+    if (Array.isArray(raw.tables)) {
+      raw.tables.forEach((t, idx) => {
+        if (t && Array.isArray(t.rows) && t.rows.length > 0) {
+          const tableRows = t.rows.map((cells) =>
+            Array.isArray(cells)
+              ? Object.fromEntries(cells.map((c, ci) => [`col_${ci + 1}`, c]))
+              : cells
+          );
+          sections.push({ title: `Table ${idx + 1}`, rows: tableRows });
+        }
+      });
+    }
+    const summary = {};
+    if (raw.title) summary.title = raw.title;
+    if (raw.url) summary.url = raw.url;
+    return {
+      type: 'sections',
+      summary,
+      sections,
+      raw: data,
+    };
+  }
+
+  // 4. Objects are displayed as labelled fields. Nested arrays/objects are
   // rendered by CellValue according to their own shape (list, nested table, etc.).
   // Do not coerce a mixed object into a top-level table just because it contains
   // arrays or nested metadata.

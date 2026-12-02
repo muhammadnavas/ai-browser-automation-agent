@@ -38,6 +38,7 @@ class ExtensionManager:
         self.task_connections: Dict[str, WebSocket] = {}
         self.task_tokens: Dict[str, str] = {}
         self.closed_tasks: Set[str] = set()
+        self.user_closed_tasks: Set[str] = set()
         self.disconnected_tasks: Set[str] = set()
         self.connection_tokens: Dict[WebSocket, str] = {}
         self.token_connections: Dict[str, WebSocket] = {}
@@ -194,6 +195,7 @@ class ExtensionManager:
                 async with self.lock:
                     if self.task_connections.get(task_id) is websocket:
                         self.closed_tasks.add(task_id)
+                        self.user_closed_tasks.add(task_id)
                         self.task_tabs.pop(task_id, None)
                         logger.warning(f"Chrome tab for task {task_id} was closed by user.")
             return True
@@ -266,8 +268,13 @@ class ExtensionManager:
                             raise RuntimeError(f"Chrome tab for task {task_id} is already initialized.")
                         if not self.active_connections:
                             raise RuntimeError("Chrome Extension is not connected. Please load and connect the extension.")
-                        auth_sockets = [ws for ws in self.active_connections if ws in self.connection_tokens]
-                        target_ws = auth_sockets[-1] if auth_sockets else next(iter(self.active_connections))
+                        pinned_tok = self.task_tokens.get(task_id)
+                        pinned_ws = self.token_connections.get(pinned_tok) if pinned_tok else None
+                        if pinned_ws is not None and pinned_ws in self.active_connections:
+                            target_ws = pinned_ws
+                        else:
+                            auth_sockets = [ws for ws in self.active_connections if ws in self.connection_tokens]
+                            target_ws = auth_sockets[-1] if auth_sockets else next(iter(self.active_connections))
                         self.closed_tasks.discard(task_id)
                         self.disconnected_tasks.discard(task_id)
                         self.task_tabs.pop(task_id, None)
@@ -321,6 +328,12 @@ class ExtensionManager:
             try:
                 await target_ws.send_json(msg)
                 response = await asyncio.wait_for(future, timeout=timeout)
+                if isinstance(response, dict) and response.get("success") is False:
+                    err_lower = str(response.get("error") or "").lower()
+                    if any(tok in err_lower for tok in ("has been closed", "no chrome tab registered", "tab was closed")):
+                        async with self.lock:
+                            self.task_tabs.pop(task_id, None)
+                            self.closed_tasks.add(task_id)
                 return response
             except asyncio.TimeoutError:
                 if command_type == "create_tab":
@@ -614,6 +627,9 @@ class ExtensionBrowserAdapter:
                 reason = str(resp.get("error") or "Chrome content script did not return a DOM snapshot.")
                 logger.warning("DOM inspection failed for task %s (attempt %s/%s): %s",
                                self.task_id, attempt, max_attempts, reason)
+                reason_lower = reason.lower()
+                if any(tok in reason_lower for tok in ("has been closed", "no chrome tab registered", "tab was closed")):
+                    return self._inspection_failure(reason, attempt)
                 if attempt < max_attempts:
                     await asyncio.sleep(0.8 * attempt)
                     continue
@@ -919,6 +935,46 @@ class ExtensionBrowserAdapter:
         except Exception:
             pass
 
+    async def reopen_tab(self, url: str) -> str:
+        """Safely open a fresh Chrome tab for this task after an unexpected tab-closed failure."""
+        if not self.is_running:
+            raise RuntimeError(f"Task {self.task_id} execution has been stopped.")
+        target_url = str(url or "").strip()
+        if not target_url or target_url == "about:blank":
+            raise ValueError("Cannot reopen tab without a valid target URL.")
+        if not target_url.startswith(("http://", "https://")):
+            target_url = "https://" + target_url
+        from backend.browser.security import validate_url_security
+        safe, reason, normalized = validate_url_security(target_url, resolve_dns=True)
+        if not safe:
+            raise ValueError(f"Tab recovery navigation blocked by security policy: {reason}")
+        target_url = normalized or target_url
+
+        async with self.manager.lock:
+            self.manager.task_tabs.pop(self.task_id, None)
+            self.manager.task_connections.pop(self.task_id, None)
+            self.manager.closed_tasks.discard(self.task_id)
+            self.manager.user_closed_tasks.discard(self.task_id)
+            self.manager.disconnected_tasks.discard(self.task_id)
+
+        resp = await self.manager.send_command(
+            task_id=self.task_id,
+            command_type="create_tab",
+            payload={"url": target_url},
+            timeout=30.0,
+        )
+        if not resp.get("success"):
+            raise RuntimeError(resp.get("error", "Failed to reopen Chrome task tab"))
+
+        data = resp.get("data", {})
+        tab_id = data.get("tab_id")
+        if tab_id:
+            self.manager.task_tabs[self.task_id] = tab_id
+        self._current_url = data.get("url", target_url)
+        logger.info("Task %s recovered closed tab with new Chrome tab #%s at %s", self.task_id, tab_id, self._current_url)
+        await self.lock_ui()
+        return self._current_url
+
     async def close_tab(self) -> None:
         """Closes the dedicated task tab in Chrome."""
         try:
@@ -941,9 +997,24 @@ class ExtensionBrowserAdapter:
             await self.clear_badges()
         except Exception:
             pass
+        try:
+            if (
+                self.manager.is_connected
+                and self.task_id in self.manager.task_tabs
+                and self.task_id not in self.manager.closed_tasks
+                and self.task_id not in self.manager.disconnected_tasks
+            ):
+                await self.manager.send_command(
+                    task_id=self.task_id,
+                    command_type="release_task",
+                    timeout=2.0,
+                )
+        except Exception:
+            pass
         async with self.manager.lock:
             self.manager.task_tabs.pop(self.task_id, None)
             self.manager.task_connections.pop(self.task_id, None)
             self.manager.closed_tasks.discard(self.task_id)
+            self.manager.user_closed_tasks.discard(self.task_id)
             self.manager.disconnected_tasks.discard(self.task_id)
         logger.info(f"Task {self.task_id} adapter stopped.")

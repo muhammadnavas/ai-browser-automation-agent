@@ -260,10 +260,16 @@ class ReportGenerator:
             else:
                 self._paragraph(pdf, f"The task status at report generation was {status}. Do not interpret this report as proof of successful completion.", 5)
 
-            extracted_data = getattr(task, "extracted_data", None)
-            if extracted_data:
+            plan_metadata = getattr(task, "plan_metadata", None) or {}
+            final_output = plan_metadata.get("final_output") if isinstance(plan_metadata, dict) else None
+            authoritative_results = (
+                final_output.get("rows")
+                if isinstance(final_output, dict) and isinstance(final_output.get("rows"), list) and final_output.get("rows")
+                else getattr(task, "extracted_data", None)
+            )
+            if authoritative_results:
                 self._section(pdf, "Results / Extracted Data")
-                self._data_block(pdf, extracted_data)
+                self._data_block(pdf, authoritative_results)
 
             context = getattr(task, "context", None)
             visited_urls = list(getattr(context, "visited_urls", []) or [])

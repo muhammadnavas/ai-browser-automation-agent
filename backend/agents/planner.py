@@ -261,6 +261,10 @@ KNOWN_SERVICES: Dict[str, str] = {
     "google maps": "https://maps.google.com",
     "google mail": "https://mail.google.com",
     "gmail": "https://mail.google.com",
+    "outlook": "https://outlook.live.com/mail",
+    "yahoo mail": "https://mail.yahoo.com",
+    "protonmail": "https://mail.proton.me",
+    "proton mail": "https://mail.proton.me",
     "google photos": "https://photos.google.com",
     "google calendar": "https://calendar.google.com",
     "google meet": "https://meet.google.com",
@@ -503,6 +507,412 @@ def _has_keyword(text: str, keywords: List[str]) -> bool:
     return False
 
 
+def clean_negations(text: str) -> str:
+    """Mask out negated instructions so they are not treated as requested user actions."""
+    if not text:
+        return ""
+    negation_pattern = re.compile(
+        r"\b(?:"
+        r"do\s+not|don['’]?t|does\s+not|doesn['’]?t|did\s+not|didn['’]?t|"
+        r"never|without|not\s+to|avoid|refrain\s+from|"
+        r"should\s+not|shouldn['’]?t|must\s+not|mustn['’]?t|cannot|can['’]?t|"
+        r"no(?:\s+(?:further|more|other))?"
+        r")\b"
+        r".*?"
+        r"(?=[.;!?\n]|\b(?:but|however|yet|except|instead|then|and\s+then|after\s+that)\b|$)",
+        flags=re.IGNORECASE,
+    )
+    return negation_pattern.sub(" ", text)
+
+
+_EMAIL_COUNT_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+}
+
+
+def extract_requested_email_limit(goal: str) -> Optional[int]:
+    """Return the requested number of recent emails from the goal (e.g. 5 for '5 most recent emails')."""
+    if not goal:
+        return None
+    affirmative = clean_negations(goal).lower()
+    patterns = (
+        r"\b(?:top|last|first|latest|recent|past)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)\b",
+        r"\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)\s+(?:most\s+)?(?:recent|latest|newest|top|unread)?\s*(?:emails?|messages?|threads?)\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, affirmative)
+        if not match:
+            continue
+        raw_num = match.group(1)
+        count = int(raw_num) if raw_num.isdigit() else _EMAIL_COUNT_WORDS.get(raw_num)
+        if count and count > 0:
+            return count
+    return None
+
+
+_EMAIL_MISSING_PLACEHOLDERS = {
+    "", "unknown", "unknown sender", "n/a", "na", "none", "null", "-", "—",
+}
+
+
+def is_missing_email_field(value: Any, *, field: str = "generic") -> bool:
+    """Return True if an extracted email field is empty or a synthetic placeholder."""
+    text = str(value or "").strip()
+    if not text:
+        return True
+    lower = text.lower()
+    if lower in _EMAIL_MISSING_PLACEHOLDERS:
+        return True
+    if field == "subject" and text == "(No Subject)":
+        return True
+    return False
+
+
+_EMAIL_FIELD_LABELS = {
+    "sender_name": "Sender Name",
+    "sender_email": "Sender Email",
+    "subject": "Subject",
+    "date_time": "Date / Time",
+    "snippet": "Snippet",
+    "unread": "Unread",
+}
+
+
+def extract_requested_email_fields(goal: str) -> List[str]:
+    """Determine requested output columns dynamically from the affirmative user goal."""
+    affirmative = clean_negations(goal or "").lower()
+    fields: List[str] = []
+    if re.search(r"\b(?:sender(?:\s+name)?|from|who)\b", affirmative):
+        fields.append("sender_name")
+    if re.search(r"\b(?:sender[_\s]+email|email\s+address|from\s+address)\b", affirmative):
+        fields.append("sender_email")
+    if re.search(r"\bsubject\b", affirmative):
+        fields.append("subject")
+    if re.search(r"\b(?:date(?:\s*(?:or|/)\s*time)?|time|timestamp|when)\b", affirmative):
+        fields.append("date_time")
+    if re.search(r"\b(?:snippet|preview)\b", affirmative):
+        fields.append("snippet")
+    if re.search(r"\b(?:unread(?:\s+status)?)\b", affirmative):
+        fields.append("unread")
+    return fields or ["sender_name", "subject", "date_time"]
+
+
+def is_email_read_or_search_goal(goal: str) -> bool:
+    """Return True when the goal asks to read, list, search, find, or extract emails without composing/modifying."""
+    goal_lower = (goal or "").lower()
+    affirmative_lower = clean_negations(goal or "").lower()
+    return (
+        _has_keyword(
+            goal_lower,
+            [
+                "gmail", "email", "emails", "inbox", "mail",
+                "outlook", "webmail", "yahoo mail", "protonmail", "proton mail",
+            ],
+        )
+        and (
+            _has_keyword(
+                affirmative_lower,
+                [
+                    "read", "check", "report", "list", "view", "inspect", "fetch",
+                    "get", "show", "recent", "search", "find", "return", "filter",
+                    "look up", "lookup", "matching", "extract", "summarize", "summary",
+                ],
+            )
+            or bool(
+                re.search(
+                    r"\bopen\b[^.;\n]{0,30}\b(?:only\s+(?:that|this|one)|that|this|one|the)\s+(?:email|message|thread)\b",
+                    affirmative_lower,
+                )
+            )
+        )
+        and not _has_keyword(affirmative_lower, ["compose", "write", "send", "draft", "reply"])
+    )
+
+
+def is_email_open_and_summarize_goal(goal: str) -> bool:
+    """Return True when the user explicitly authorizes opening an individual email to read or summarize its body."""
+    goal_lower = (goal or "").lower()
+    if re.search(
+        r"\b(?:do not|don't|never|without)\b[^.;\n]{0,40}\bopen(?:ing)?\b[^.;\n]{0,30}\b(?:individual\s+|any\s+)?emails?\b",
+        goal_lower,
+    ):
+        return False
+    if not is_email_read_or_search_goal(goal):
+        return False
+    affirmative_lower = clean_negations(goal or "").lower()
+    return bool(
+        re.search(
+            r"\b(?:summarize|summary|main\s+points|bullet\s*points?|key\s+points|full\s+(?:text|body|email|contents)|read\s+(?:the\s+)?(?:body|contents|instructions))\b",
+            affirmative_lower,
+        )
+        or re.search(
+            r"\bopen\b[^.;\n]{0,30}\b(?:only\s+(?:that|this|one)|that|this|one|the)\s+(?:email|message|thread)\b",
+            affirmative_lower,
+        )
+    )
+
+
+def _extract_opened_email_record(extracted_items: List[Any]) -> Optional[Dict[str, Any]]:
+    """Return the latest extracted opened-email object containing a non-empty message body."""
+    for item in reversed(extracted_items or []):
+        if not isinstance(item, dict):
+            continue
+        opened = item.get("opened_email")
+        if isinstance(opened, dict) and str(opened.get("body") or "").strip():
+            return opened
+        if str(item.get("body") or "").strip() and (
+            item.get("subject") or item.get("sender_name") or item.get("sender")
+        ):
+            return item
+    return None
+
+
+def _summarize_opened_email_deterministic(goal: str, opened_email: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a strictly grounded 3-5 bullet summary from extracted opened-email body text."""
+    body = re.sub(r"\r\n?", "\n", str(opened_email.get("body") or "")).strip()
+    sender_name = str(
+        opened_email.get("sender_name") or opened_email.get("sender") or opened_email.get("sender_email") or ""
+    ).strip()
+    sender_email = str(opened_email.get("sender_email") or "").strip()
+    subject = str(opened_email.get("subject") or "").strip()
+    date_time = str(opened_email.get("date_time") or opened_email.get("date") or "").strip()
+
+    raw_lines = [re.sub(r"\s+", " ", ln).strip(" -•*\t") for ln in body.splitlines()]
+    candidates: List[str] = []
+    for ln in raw_lines:
+        if len(ln) < 12:
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", ln):
+            cleaned = sent.strip()
+            if len(cleaned) >= 12 and cleaned not in candidates:
+                candidates.append(cleaned)
+
+    important_terms = ("date", "time", "tuesday", "monday", "wednesday", "thursday", "friday", "saturday", "sunday",
+                       "am", "pm", "utc", "ist", "est", "pst", "register", "join", "rsvp", "bring", "install",
+                       "deadline", "link", "location", "where", "when", "instruction", "step", "requirement", "note")
+    prioritized: List[str] = []
+    other: List[str] = []
+    for cand in candidates:
+        cand_l = cand.lower()
+        if any(re.search(rf"\b{re.escape(t)}\b", cand_l) for t in important_terms):
+            prioritized.append(cand)
+        else:
+            other.append(cand)
+
+    bullets = (prioritized + other)[:5]
+    if not bullets and body:
+        bullets = [re.sub(r"\s+", " ", body)[:280].strip()]
+
+    important_details = [c for c in candidates if any(k in c.lower() for k in ("tuesday", "monday", "wednesday", "thursday", "friday", "am", "pm", "utc", "ist", "est", "pst", "date", "time", "register", "join", "must", "need to", "bring", "before"))][:5]
+    markdown_bullets = "\n".join(f"- {b}" for b in bullets)
+    return {
+        "format": "email_summary",
+        "sender_name": sender_name,
+        "sender_email": sender_email,
+        "subject": subject,
+        "date_time": date_time,
+        "bullet_points": bullets,
+        "summary": markdown_bullets,
+        "important_details": important_details,
+        "body_char_count": len(body),
+        "rows": [
+            {
+                "sender_name": sender_name,
+                "subject": subject,
+                "date_time": date_time,
+                "summary": markdown_bullets,
+                "bullet_points": bullets,
+            }
+        ],
+    }
+
+
+def _collect_email_records(extracted_items: List[Any]) -> List[Dict[str, Any]]:
+    """Collect and deduplicate structured email rows in visible inbox order."""
+    records: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add_row(raw: Any) -> None:
+        if not isinstance(raw, dict):
+            return
+        raw_sender = raw.get("sender_name") or raw.get("sender") or raw.get("from") or ""
+        sender = "" if is_missing_email_field(raw_sender, field="sender") else str(raw_sender).strip()
+        raw_email = raw.get("sender_email") or ""
+        sender_email = "" if is_missing_email_field(raw_email, field="sender_email") else str(raw_email).strip()
+        if not sender and sender_email:
+            sender = sender_email
+
+        raw_subject = raw.get("subject") or ""
+        subject = "" if is_missing_email_field(raw_subject, field="subject") else str(raw_subject).strip()
+
+        raw_date = (
+            raw.get("date_time")
+            or raw.get("date")
+            or raw.get("timestamp")
+            or raw.get("time")
+            or ""
+        )
+        date_time = "" if is_missing_email_field(raw_date, field="date_time") else str(raw_date).strip()
+
+        snippet = str(raw.get("snippet") or "").strip()
+        unread = raw.get("unread")
+
+        if not (sender or sender_email or subject or date_time or snippet):
+            return
+        dedupe_key = (sender.lower(), sender_email.lower(), subject.lower(), date_time.lower())
+        if dedupe_key in seen:
+            return
+        seen.add(dedupe_key)
+        entry: Dict[str, Any] = {
+            "sender_name": sender,
+            "sender_email": sender_email,
+            "subject": subject,
+            "date_time": date_time,
+        }
+        if snippet:
+            entry["snippet"] = snippet
+        if unread is not None:
+            entry["unread"] = bool(unread)
+        records.append(entry)
+
+    email_lists: List[List[Any]] = []
+    loose_items: List[Any] = []
+    for item in (extracted_items or []):
+        if isinstance(item, dict):
+            emails_list = item.get("emails")
+            if isinstance(emails_list, list):
+                email_lists.append(emails_list)
+            elif any(k in item for k in ("sender_name", "sender", "subject", "date_time")):
+                loose_items.append(item)
+        elif isinstance(item, list):
+            loose_items.extend(item)
+
+    if email_lists:
+        # If at least one snapshot extracted real sender values, drop earlier
+        # placeholder/empty-sender snapshots so broken attempts cannot crowd
+        # out valid rows in top-N selection.
+        def _list_has_sender(rows_list: List[Any]) -> bool:
+            for row in rows_list:
+                if not isinstance(row, dict):
+                    continue
+                cand_s = row.get("sender_name") or row.get("sender") or row.get("from") or ""
+                cand_e = row.get("sender_email") or ""
+                if (not is_missing_email_field(cand_s, field="sender")) or (
+                    not is_missing_email_field(cand_e, field="sender_email")
+                ):
+                    return True
+            return False
+
+        usable_lists = [lst for lst in email_lists if _list_has_sender(lst)]
+        chosen_lists = usable_lists if usable_lists else email_lists
+        for lst in chosen_lists:
+            for email_row in lst:
+                _add_row(email_row)
+
+    for sub in loose_items:
+        _add_row(sub)
+    return records
+
+
+def _has_usable_email_rows(formatted_emails: Optional[Dict[str, Any]]) -> bool:
+    """Return True when formatted email rows contain at least one populated primary column."""
+    if not isinstance(formatted_emails, dict):
+        return False
+    rows = formatted_emails.get("rows") or []
+    if not rows:
+        return False
+    columns = formatted_emails.get("columns") or []
+    if "sender_name" in columns:
+        return any(not is_missing_email_field(r.get("sender_name"), field="sender") for r in rows if isinstance(r, dict))
+    if "sender_email" in columns:
+        return any(not is_missing_email_field(r.get("sender_email"), field="sender_email") for r in rows if isinstance(r, dict))
+    return any(
+        isinstance(r, dict) and any(str(v or "").strip() for v in r.values())
+        for r in rows
+    )
+
+
+def format_email_table_output(goal: str, extracted_items: List[Any]) -> Optional[Dict[str, Any]]:
+    """Select the requested N most recent emails and format them into a table structure."""
+    all_records = _collect_email_records(extracted_items)
+    if not all_records:
+        return None
+    requested_limit = extract_requested_email_limit(goal)
+    selected_full = all_records[:requested_limit] if requested_limit else list(all_records)
+    columns = extract_requested_email_fields(goal)
+
+    rows: List[Dict[str, Any]] = []
+    for rec in selected_full:
+        rows.append({col: rec.get(col, "") for col in columns})
+
+    def _cell(value: Any) -> str:
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        return re.sub(r"\s+", " ", str(value or "")).replace("|", "\\|").strip() or "—"
+
+    headers = [_EMAIL_FIELD_LABELS.get(col, col.replace("_", " ").title()) for col in columns]
+    lines = [
+        "| # | " + " | ".join(headers) + " |",
+        "| --- | " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for idx, row in enumerate(rows, start=1):
+        lines.append(
+            f"| {idx} | " + " | ".join(_cell(row.get(col)) for col in columns) + " |"
+        )
+    return {
+        "columns": columns,
+        "rows": rows,
+        "row_count": len(rows),
+        "requested_count": requested_limit,
+        "total_extracted": len(all_records),
+        "markdown_table": "\n".join(lines),
+    }
+
+
+def _summarize_extracted_for_prompt(goal: str, extracted_data: List[Any]) -> str:
+    """Build a compact prompt summary that preserves structured email records or opened email bodies."""
+    if not extracted_data:
+        return ""
+    if is_email_open_and_summarize_goal(goal):
+        opened_email = _extract_opened_email_record(extracted_data)
+        if opened_email:
+            payload = {
+                "opened_email": {
+                    "sender_name": opened_email.get("sender_name") or opened_email.get("sender") or "",
+                    "sender_email": opened_email.get("sender_email") or "",
+                    "subject": opened_email.get("subject") or "",
+                    "date_time": opened_email.get("date_time") or opened_email.get("date") or "",
+                    "body": str(opened_email.get("body") or "")[:5000],
+                }
+            }
+            return json.dumps(payload, indent=1, ensure_ascii=False)[:5600]
+    formatted_emails = format_email_table_output(goal, extracted_data)
+    if formatted_emails:
+        payload = {
+            "total_extracted_emails": formatted_emails["total_extracted"],
+            "selected_recent_emails": formatted_emails["rows"],
+            "markdown_table": formatted_emails["markdown_table"],
+        }
+        return json.dumps(payload, indent=1, ensure_ascii=False)[:2500]
+
+    recent_extracts = []
+    for entry in extracted_data[-2:]:
+        if isinstance(entry, dict):
+            compact = {}
+            for k, v in entry.items():
+                if k in ("headings", "paragraphs", "tables") and isinstance(v, list):
+                    compact[f"{k}_count"] = len(v)
+                    compact[k] = v[:5]
+                else:
+                    compact[k] = v
+            recent_extracts.append(compact)
+    if recent_extracts:
+        return json.dumps(recent_extracts, indent=1, ensure_ascii=False, default=str)[:1500]
+    return ""
+
+
 def extract_click_target(goal: str) -> Optional[str]:
     """
     Extract requested element text or link name to click from a natural language goal.
@@ -515,7 +925,9 @@ def extract_click_target(goal: str) -> Optional[str]:
     """
     if not goal:
         return None
-    goal_str = goal.strip()
+    goal_str = clean_negations(goal).strip()
+    if not goal_str:
+        return None
 
     # Pattern 1: Quoted targets, e.g. click "More information" or click 'Learn more'
     m_quoted = re.search(
@@ -1774,6 +2186,8 @@ class AIAgentPlanner:
         target parameters, click targets, and required agent capabilities/tools.
         """
         goal_lower = (goal or "").lower()
+        goal_affirmative = clean_negations(goal or "")
+        goal_affirmative_lower = goal_affirmative.lower()
 
         # 1. Detect target URL / Domain (check KNOWN_SERVICES in order — specific before generic)
         detected_domain = extract_target_url(goal, start_url) or ""
@@ -1818,7 +2232,7 @@ class AIAgentPlanner:
         requires_human_approval = False
 
         click_target = extract_click_target(goal)
-        has_click_intent = bool(click_target) or _has_keyword(goal_lower, ["click", "tap", "press", "follow link", "open link"])
+        has_click_intent = bool(click_target) or _has_keyword(goal_affirmative_lower, ["click", "tap", "press", "follow link", "open link"])
 
         has_search_intent = (
             _has_keyword(goal_lower, ["search", "searching", "find", "finding", "look up"])
@@ -1864,16 +2278,39 @@ class AIAgentPlanner:
             category_label = "Document & File Download"
             tools.extend(["File Downloader", "File Verification", "CSV Report Generator"])
         elif (
-            _has_keyword(goal_lower, ["compose email", "write an email", "send an email", "draft an email", "new email", "reply to an email", "write a sample gmail"])
+            _has_keyword(goal_affirmative_lower, ["compose email", "write an email", "send an email", "draft an email", "new email", "reply to an email", "write a sample gmail"])
             or (
                 _has_keyword(goal_lower, ["gmail", "mail"])
-                and _has_keyword(goal_lower, ["write", "compose", "draft", "send"])
+                and _has_keyword(goal_affirmative_lower, ["write", "compose", "draft", "send"])
             )
         ):
             category_key = "email_composition"
             category_label = "Email Composition & Sending"
             tools.extend(["Interactive Element Control", "Form Discovery", "Human Approval Gate", "Send Verification"])
             requires_human_approval = True
+        elif is_email_read_or_search_goal(goal):
+            category_key = "email_read"
+            category_label = (
+                "Email Search & Extraction"
+                if has_search_intent
+                else "Email Reading & Inbox Inspection"
+            )
+            tools.extend(["Search Engine", "Data Extractor", "Summary Reporter"] if has_search_intent else ["Data Extractor", "Summary Reporter"])
+            requires_human_approval = False
+            if has_search_intent:
+                sender_match = re.search(
+                    r"(?:emails?|messages?|mail)\s+from\s+[*\"']?([^.;,\n\"'*]+?)[*\"']?(?=[.;,\n]|$|\s+(?:with\s+(?:the\s+)?subject|find|return|and\s+return|do\s+not|don't|without|open)\b)",
+                    goal,
+                    flags=re.IGNORECASE,
+                )
+                if sender_match:
+                    sender_phrase = sender_match.group(1).strip()
+                    if sender_phrase:
+                        clean_query = f"from:{sender_phrase}"
+                else:
+                    first_sentence = re.split(r"[.;\n]", str(clean_query or ""))[0].strip()
+                    if first_sentence:
+                        clean_query = first_sentence
         elif is_nav_goal and not has_search_intent and not _has_keyword(
             goal_lower,
             [
@@ -1910,6 +2347,86 @@ class AIAgentPlanner:
     def get_plan_metadata(self, goal: str, start_url: str = "") -> Dict[str, Any]:
         """Return structured task understanding metadata for API and UI rendering."""
         return self._analyze_task_intent(goal, start_url)
+
+    def summarize_opened_email(
+        self,
+        goal: str,
+        opened_email: Dict[str, Any],
+        planner_action_data: Any = None,
+    ) -> Dict[str, Any]:
+        """Produce a grounded 3-5 bullet summary strictly from an extracted opened email body."""
+        base = _summarize_opened_email_deterministic(goal, opened_email)
+        body_text = str(opened_email.get("body") or "").strip()
+        if not body_text:
+            return base
+
+        # Prefer valid grounded bullets explicitly supplied by the planner LLM when present.
+        if isinstance(planner_action_data, dict):
+            raw_bullets = planner_action_data.get("bullet_points")
+            if isinstance(raw_bullets, list):
+                cleaned = [str(b or "").strip(" -•*\t") for b in raw_bullets if str(b or "").strip()]
+                if cleaned:
+                    bullets = cleaned[:5]
+                    summary_md = "\n".join(f"- {b}" for b in bullets)
+                    base["bullet_points"] = bullets
+                    base["summary"] = summary_md
+                    if isinstance(planner_action_data.get("important_details"), list):
+                        base["important_details"] = [
+                            str(d).strip() for d in planner_action_data["important_details"] if str(d or "").strip()
+                        ][:5]
+                    base["rows"] = [{
+                        "sender_name": base["sender_name"],
+                        "subject": base["subject"],
+                        "date_time": base["date_time"],
+                        "summary": summary_md,
+                        "bullet_points": bullets,
+                        "important_details": base["important_details"],
+                    }]
+                    return base
+
+        # Otherwise ask the configured LLM once strictly against the extracted email body.
+        if getattr(self, "client", None) and hasattr(self, "_call_llm"):
+            try:
+                summary_prompt = (
+                    "Summarize the following opened email accurately using ONLY facts explicitly present in the email body.\n"
+                    f"USER GOAL: {goal}\n"
+                    f"SENDER: {base['sender_name']} <{base['sender_email']}>\n"
+                    f"SUBJECT: {base['subject']}\n"
+                    f"DATE/TIME: {base['date_time']}\n"
+                    f"EMAIL BODY:\n{body_text[:5000]}\n\n"
+                    'Return ONLY valid JSON: {"bullet_points": ["..."], "important_details": ["..."]}. '
+                    "Provide 3 to 5 concise bullet points including any key dates, times, or instructions."
+                )
+                raw = str(self._call_llm(summary_prompt, "application/json") or "").strip()
+                if raw.startswith("```"):
+                    lines = raw.splitlines()[1:]
+                    if lines and lines[-1].strip().startswith("```"):
+                        lines = lines[:-1]
+                    raw = "\n".join(lines).strip()
+                parsed = json.loads(raw)
+                raw_bullets = parsed.get("bullet_points") if isinstance(parsed, dict) else None
+                if isinstance(raw_bullets, list):
+                    cleaned = [str(b or "").strip(" -•*\t") for b in raw_bullets if str(b or "").strip()]
+                    if cleaned:
+                        bullets = cleaned[:5]
+                        summary_md = "\n".join(f"- {b}" for b in bullets)
+                        base["bullet_points"] = bullets
+                        base["summary"] = summary_md
+                        if isinstance(parsed.get("important_details"), list):
+                            base["important_details"] = [
+                                str(d).strip() for d in parsed["important_details"] if str(d or "").strip()
+                            ][:5]
+                        base["rows"] = [{
+                            "sender_name": base["sender_name"],
+                            "subject": base["subject"],
+                            "date_time": base["date_time"],
+                            "summary": summary_md,
+                            "bullet_points": bullets,
+                            "important_details": base["important_details"],
+                        }]
+            except Exception as exc:
+                logger.warning("LLM email summarization fallback to deterministic summary: %s", exc)
+        return base
 
     # ------------------------------------------------------------------
     # Plan generation (called once before execution loop)
@@ -2455,6 +2972,41 @@ Return only a JSON array of strings."""
             ])
             return plan
 
+        # 5b. Email reading / search / open-and-summarize intent
+        if cat == "email_read":
+            if is_email_open_and_summarize_goal(goal):
+                if target:
+                    plan.append(f"Open webmail at {target} and wait for the mailbox to load")
+                else:
+                    plan.append("Open webmail mailbox")
+                plan.extend([
+                    f"Locate the matching email for '{clean_q or 'the requested subject/sender'}'",
+                    "Open only the requested email without clicking links or modifying the message",
+                    "Extract the full email body and summarize its main points in 3 to 5 grounded bullet points",
+                ])
+                return plan
+            if intent.get("has_search_intent"):
+                if target:
+                    plan.append(f"Open webmail at {target} and wait for the mailbox to load")
+                else:
+                    plan.append("Open webmail mailbox")
+                plan.extend([
+                    f"Search the mailbox for '{clean_q or 'matching emails'}' and wait for results to load",
+                    "Extract the requested email fields from matching results without opening individual emails",
+                    "Format the extracted email details into a table structure and verify the final output",
+                ])
+                return plan
+            if target:
+                plan.append(f"Open Gmail at {target} and wait for inbox to load")
+            else:
+                plan.append("Open Gmail inbox")
+            plan.extend([
+                "Wait for the Gmail inbox view to load completely",
+                "Extract the sender name, subject, and timestamp from the five most recent visible emails",
+                "Format the extracted email details into a table structure and verify the final output",
+            ])
+            return plan
+
         # 6. Generic task
         if target:
             plan.append(f"Navigate to {target}")
@@ -2643,7 +3195,7 @@ If the original goal is already complete, return ["Verify the requested outcome 
 
         # 3. Extraction / Report stage
         if action_type == ActionType.EXTRACT:
-            return find_milestone_idx(["extract", "compile", "summary", "report", "collect"], max(1, total_milestones - 2))
+            return find_milestone_idx(["extract", "compile", "summary", "report", "collect", "read", "email", "inbox"], max(1, total_milestones - 2))
 
         # 4. Form Filling / Upload stage
         if action_type in (
@@ -3461,11 +4013,33 @@ If the original goal is already complete, return ["Verify the requested outcome 
         ]
         history_str = "\n".join(history_lines) if history_lines else "  (no prior steps)"
 
-        # Extracted data summary (last 2 extractions)
-        extracted_summary = ""
-        recent_extracts = [e for e in extracted_data[-2:] if isinstance(e, dict)]
-        if recent_extracts:
-            extracted_summary = json.dumps(recent_extracts, indent=1)[:1500]
+        # Extracted data summary (preserve structured email records before generic metadata)
+        raw_formatted_emails = format_email_table_output(goal, extracted_data)
+        formatted_emails = raw_formatted_emails if _has_usable_email_rows(raw_formatted_emails) else None
+        is_open_summarize_email = is_email_open_and_summarize_goal(goal)
+        opened_email_rec = _extract_opened_email_record(extracted_data) if is_open_summarize_email else None
+        task_intent_pre = self._analyze_task_intent(goal)
+        curr_url_l = str(page_info.get("url") or "").lower()
+        has_searched_or_typed = (
+            any(str(h.get("action") or "").lower() in ("fill", "fill_field", "type_text", "press", "press_key") for h in (trajectory_history or []))
+            or any(tok in curr_url_l for tok in ("#search", "?q=", "/search"))
+        )
+        needs_email_search_first = (
+            task_intent_pre.get("category_key") == "email_read"
+            and bool(task_intent_pre.get("has_search_intent"))
+            and not has_searched_or_typed
+        )
+        extract_count = sum(1 for h in (trajectory_history or []) if str(h.get("action") or "").lower() == "extract")
+        consecutive_extracts = 0
+        for h in reversed(trajectory_history or []):
+            act = str(h.get("action") or "").lower()
+            if act == "extract":
+                consecutive_extracts += 1
+            elif act == "wait":
+                continue
+            else:
+                break
+        extracted_summary = _summarize_extracted_for_prompt(goal, extracted_data)
 
         # Sanitize user approval context: never pass raw approval responses to LLM
         approval_ctx = ""
@@ -3486,16 +4060,63 @@ If the original goal is already complete, return ["Verify the requested outcome 
             pass
 
         # ── Prompt ───────────────────────────────────────────────────────
-        milestone_block = (
-            "ACTIVE MILESTONE (the current objective to advance):\n"
-            + json.dumps({
-                "id": active_milestone.get("id"),
-                "title": active_milestone.get("title"),
-                "status": active_milestone.get("status"),
-            }, ensure_ascii=False)
-            + "\nAdvance this milestone by interacting with its target element. In a form, advance through the form fields sequentially until all fields are complete, then request approval before submitting."
-            if active_milestone else "(No milestone supplied)"
-        )
+        is_extract_milestone = False
+        if active_milestone:
+            ms_title_lower = str(active_milestone.get("title") or "").lower()
+            is_extract_milestone = any(kw in ms_title_lower for kw in ("extract", "read", "scrape", "collect", "gather", "summary"))
+            if is_open_summarize_email:
+                if opened_email_rec and not needs_email_search_first:
+                    milestone_guidance = (
+                        "The full body of the requested email has been extracted into PREVIOUSLY EXTRACTED DATA (`opened_email`). "
+                        "Return 'finish' with a 3-5 bullet summary (`bullet_points` and `summary`) strictly grounded in the extracted email body, including key dates, times, and instructions."
+                    )
+                elif needs_email_search_first:
+                    milestone_guidance = (
+                        "Search the mailbox first to locate the requested email before opening it."
+                    )
+                else:
+                    milestone_guidance = (
+                        "Open ONLY the single requested email row if it is not yet open, then emit 'extract' inside the opened message view so the full email body is captured. "
+                        "Do not summarize solely from inbox list snippets, do not click body links, and do not reply/forward/modify the email."
+                    )
+            elif formatted_emails and not needs_email_search_first:
+                milestone_guidance = (
+                    "The requested email records have already been extracted and are shown in PREVIOUSLY EXTRACTED DATA. "
+                    "Return 'finish' and include the formatted selected records in 'extracted_data' instead of waiting or re-extracting."
+                )
+            elif needs_email_search_first:
+                milestone_guidance = (
+                    "This task requires searching the mailbox before extracting emails. "
+                    "Use the search box first to filter for the requested sender/query instead of extracting the unfiltered inbox."
+                )
+            elif is_extract_milestone and consecutive_extracts >= 2:
+                milestone_guidance = (
+                    f"Extraction has already run {extract_count} times without producing complete records. "
+                    "Do NOT emit 'extract' again. Return 'finish' honestly reporting whether the inbox is empty or the requested fields could not be extracted."
+                )
+            elif is_extract_milestone:
+                milestone_guidance = (
+                    "Advance this milestone by capturing the requested information. "
+                    "If the target records/emails/content are visible on the page, emit the 'extract' action "
+                    "to record them. Do not use 'wait' if the content is already visible."
+                )
+            else:
+                milestone_guidance = (
+                    "Advance this milestone by interacting with its target element. "
+                    "In a form, advance through the form fields sequentially until all fields are complete, "
+                    "then request approval before submitting."
+                )
+            milestone_block = (
+                "ACTIVE MILESTONE (the current objective to advance):\n"
+                + json.dumps({
+                    "id": active_milestone.get("id"),
+                    "title": active_milestone.get("title"),
+                    "status": active_milestone.get("status"),
+                }, ensure_ascii=False)
+                + f"\n{milestone_guidance}"
+            )
+        else:
+            milestone_block = "(No milestone supplied)"
         prompt = f"""{SYSTEM_PROMPT}
 
 ═══════════════════════════════════════════════════════════
@@ -3647,16 +4268,20 @@ INSTRUCTIONS: Choose the BEST NEXT single action.
 
         action_str = data.get("action")
         expected_milestone_id = str(active_milestone.get("id") or "") if active_milestone else None
-        if expected_milestone_id and data.get("milestone_id") != expected_milestone_id:
-            logger.warning(
-                "Planner action milestone mismatch: expected %s, received %s; falling back to WAIT.",
-                expected_milestone_id, data.get("milestone_id"),
-            )
-            return BrowserAction(
-                action=ActionType.WAIT,
-                milestone_id=expected_milestone_id,
-                reasoning="The proposed action was not explicitly bound to the active milestone. Re-evaluating the current milestone.",
-            )
+        if expected_milestone_id:
+            supplied_ms = data.get("milestone_id")
+            if supplied_ms in (None, "", "null"):
+                data["milestone_id"] = expected_milestone_id
+            elif supplied_ms != expected_milestone_id:
+                logger.warning(
+                    "Planner action milestone mismatch: expected %s, received %s; falling back to WAIT.",
+                    expected_milestone_id, supplied_ms,
+                )
+                return BrowserAction(
+                    action=ActionType.WAIT,
+                    milestone_id=expected_milestone_id,
+                    reasoning="The proposed action was not explicitly bound to the active milestone. Re-evaluating the current milestone.",
+                )
         is_valid_action, validation_error = validate_action_payload(action_str, data)
         if not is_valid_action:
             logger.warning("Invalid planner tool call (%s): %s; falling back to WAIT", action_str, validation_error)
@@ -3668,14 +4293,63 @@ INSTRUCTIONS: Choose the BEST NEXT single action.
             logger.warning("Unknown action '%s' from LLM — using WAIT instead of an unintended extraction.", action_str)
             action_type = ActionType.WAIT
 
-        explicit_extraction_intent = _has_keyword(
-            goal.lower(),
-            ["extract", "scrape", "summarize", "summary", "collect data", "gather data",
-             "research", "compare", "list results", "get headlines", "find articles"],
+        task_intent_info = self._analyze_task_intent(goal)
+        explicit_extraction_intent = (
+            task_intent_info.get("category_key") in ("search_extraction", "email_read")
+            or _has_keyword(
+                goal.lower(),
+                ["extract", "scrape", "summarize", "summary", "collect data", "gather data",
+                 "research", "compare", "list results", "get headlines", "find articles",
+                 "read", "report", "emails", "inbox", "recent emails", "list emails", "get emails"],
+            )
         )
+
+        if (
+            action_type == ActionType.WAIT
+            and not formatted_emails
+            and not needs_email_search_first
+            and (is_extract_milestone or task_intent_info.get("category_key") in ("search_extraction", "email_read"))
+        ):
+            reasoning_lower = str(data.get("reasoning") or "").lower()
+            if any(kw in reasoning_lower for kw in ("extract", "capture sender", "read visible", "read email", "extract visible", "extract email", "read the")):
+                logger.info("Aligning model action to EXTRACT based on explicit extraction intent in reasoning.")
+                action_type = ActionType.EXTRACT
+
+        if (
+            action_type == ActionType.EXTRACT
+            and (consecutive_extracts >= 2 or formatted_emails is not None)
+            and (task_intent_info.get("category_key") == "email_read" or is_extract_milestone)
+        ):
+            logger.warning(
+                "Stopping repeated EXTRACT (consecutive=%d, total=%d); transitioning to FINISH.",
+                consecutive_extracts,
+                extract_count,
+            )
+            action_type = ActionType.FINISH
+
         if action_type == ActionType.EXTRACT and not explicit_extraction_intent:
             logger.info("Suppressing unsolicited EXTRACT action for non-extraction task: %s", goal[:160])
             action_type = ActionType.WAIT
+
+        # For email-read tasks finishing after extraction, ensure the formatted top-N table or grounded email summary is attached
+        action_extracted_data = data.get("extracted_data")
+        if action_type == ActionType.FINISH and task_intent_info.get("category_key") == "email_read":
+            if is_open_summarize_email and opened_email_rec:
+                action_extracted_data = self.summarize_opened_email(goal, opened_email_rec, action_extracted_data)
+            else:
+                merged_finish = dict(action_extracted_data) if isinstance(action_extracted_data, dict) else {}
+                if formatted_emails:
+                    merged_finish.setdefault("status", "Success")
+                    merged_finish["emails"] = formatted_emails["rows"]
+                    merged_finish["row_count"] = formatted_emails["row_count"]
+                    merged_finish["columns"] = formatted_emails["columns"]
+                    merged_finish["markdown_table"] = formatted_emails["markdown_table"]
+                    action_extracted_data = merged_finish
+                elif consecutive_extracts >= 2:
+                    merged_finish.setdefault("status", "Incomplete")
+                    merged_finish.setdefault("emails", [])
+                    merged_finish.setdefault("row_count", 0)
+                    action_extracted_data = merged_finish
 
         # For navigate, the LLM may put the URL in "text" or "url" key — handle both
         nav_url = data.get("url") or (data.get("text") if action_type == ActionType.NAVIGATE else None)
@@ -3699,7 +4373,7 @@ INSTRUCTIONS: Choose the BEST NEXT single action.
             checked=data.get("checked"),
             wait_selector=data.get("wait_selector"),
             reasoning=data.get("reasoning", "LLM reasoning step"),
-            extracted_data=data.get("extracted_data"),
+            extracted_data=action_extracted_data,
             milestone_id=str(active_milestone.get("id")) if active_milestone else None,
         )
 
@@ -3735,7 +4409,7 @@ INSTRUCTIONS: Choose the BEST NEXT single action.
             )
             if folder_target:
                 ft_lower = folder_target.lower()
-                if "folders/" in page_url and (
+                if ("folders/" in page_url or "drive.google.com" in page_url) and (
                     ft_lower in page_title
                     or any(ft_lower in h for h in headings)
                     or f"my drive > {ft_lower}" in page_text
@@ -3777,6 +4451,29 @@ INSTRUCTIONS: Choose the BEST NEXT single action.
                 return {
                     "complete": True,
                     "evidence": "Form submission confirmation observed on page.",
+                }
+
+        # 6. Gmail session / inbox load / email extraction milestones
+        is_gmail_inbox = "mail.google.com" in page_url and "accounts.google.com" not in page_url
+        if is_gmail_inbox and (
+            any(kw in milestone_title_lower for kw in ["navigate to gmail", "open gmail", "logged in", "active session"])
+            or ("inbox" in milestone_title_lower and any(kw in milestone_title_lower for kw in ["wait", "load", "open", "view"]))
+        ):
+            if "#inbox" in page_url or "inbox" in page_title or (action and action.action == ActionType.EXTRACT):
+                return {
+                    "complete": True,
+                    "evidence": f"Gmail inbox is loaded at {page_info.get('url')} (Title: {page_info.get('title')}).",
+                }
+
+        # 7. Data extraction / email reading milestone (do not mark final format/table verification complete before FINISH)
+        if (
+            any(kw in milestone_title_lower for kw in ["extract", "read", "collect", "gather", "scrape", "summary", "email"])
+            and not any(kw in milestone_title_lower for kw in ["format", "table", "verify the final", "verify all"])
+        ):
+            if action and action.action == ActionType.EXTRACT:
+                return {
+                    "complete": True,
+                    "evidence": f"Successfully extracted page data for '{milestone.get('title')}'.",
                 }
 
         if not (self.ollama_enabled or self.client or self.groq_api_key):
@@ -3854,6 +4551,7 @@ Return ONLY this JSON object with a real JSON boolean:
         extracted_data: List[Any],
         trajectory_history: List[Dict[str, Any]],
         task_context: Optional[Any] = None,
+        active_milestone: Optional[Dict[str, Any]] = None,
     ) -> BrowserAction:
         """
         Rule-based fallback planner for when the LLM is unavailable.
@@ -3867,6 +4565,10 @@ Return ONLY this JSON object with a real JSON boolean:
         intent        = self._analyze_task_intent(goal)
         click_target  = intent.get("click_target")
         has_click_intent = intent.get("has_click_intent")
+
+        active_ms_title = str((active_milestone or {}).get("title") or "").lower()
+        is_extract_ms = any(kw in active_ms_title for kw in ("extract", "read the", "read visible", "read email", "inbox inspection", "capture sender"))
+        ms_id = (active_milestone or {}).get("id")
 
         has_navigated = any(h.get("action") == "navigate" for h in trajectory_history)
         has_typed     = any(h.get("action") in ("type_text", "fill", "fill_field") for h in trajectory_history)
@@ -3894,6 +4596,7 @@ Return ONLY this JSON object with a real JSON boolean:
                 action=ActionType.NAVIGATE,
                 url=target_url,
                 text=target_url,
+                milestone_id=ms_id,
                 reasoning=f"Navigating directly to requested target URL: {target_url}",
             )
 
@@ -3903,8 +4606,133 @@ Return ONLY this JSON object with a real JSON boolean:
                 action=ActionType.NAVIGATE,
                 url=start_target,
                 text=start_target,
+                milestone_id=ms_id,
                 reasoning=f"Navigating to starting domain for task: '{goal}'",
             )
+
+        # ── Step 1b: Email reading / Search results / Open-and-summarize ─
+        is_open_summarize = is_email_open_and_summarize_goal(goal)
+        is_email_read_task = (
+            intent.get("category_key") == "email_read"
+            or is_extract_ms
+            or any(kw in goal_lower for kw in ("read email", "read emails", "recent emails", "inbox"))
+        )
+        has_searched_or_typed = (
+            has_typed
+            or any(tok in url for tok in ("#search", "?q=", "/search"))
+        )
+        needs_search_first = bool(intent.get("has_search_intent")) and not has_searched_or_typed
+        is_on_mail = (
+            any(d in url for d in ("mail.google.com", "outlook.live.com", "outlook.office.com", "mail.yahoo.com", "mail.proton.me"))
+            or "inbox" in url
+            or "webmail" in url
+            or (target_url and domains_match(url, target_url))
+        )
+        if is_open_summarize and is_on_mail and not needs_search_first:
+            opened_email_rec = _extract_opened_email_record(extracted_data)
+            extract_count = sum(1 for h in trajectory_history if h.get("action") == "extract")
+            if opened_email_rec:
+                summary_payload = self.summarize_opened_email(goal, opened_email_rec)
+                summary_payload["url"] = page_info.get("url")
+                summary_payload["status"] = "Success"
+                summary_payload["total_steps"] = step_number
+                return BrowserAction(
+                    action=ActionType.FINISH,
+                    milestone_id=ms_id,
+                    reasoning="Opened the requested email, extracted the full body, and generated a grounded bullet-point summary.",
+                    extracted_data=summary_payload,
+                )
+
+            has_clicked_row = any(
+                h.get("action") in ("click", "double_click")
+                and not any(s in str(h.get("description") or "").lower() for s in ("search mail", "search box", "search query"))
+                for h in trajectory_history
+            )
+            is_thread_url = bool(
+                re.search(r"#(?:inbox|search/[^/]+|all|sent|starred)/[A-Za-z0-9_-]{8,}", url)
+                or "/mail/0/id/" in url
+            )
+            if not has_clicked_row and not is_thread_url:
+                subject_match = re.search(r'subject\s+["\']([^"\']+)["\']', goal, flags=re.IGNORECASE)
+                quoted_match = subject_match or re.search(r'["\']([^"\']{8,})["\']', goal)
+                desired_tokens = []
+                if quoted_match:
+                    desired_tokens = [w for w in re.findall(r"[a-z0-9]{3,}", quoted_match.group(1).lower()) if w not in ("the", "and", "for", "with", "your")]
+                best_el = None
+                best_score = 0
+                for el in elements:
+                    tag = str(el.get("tag") or "").lower()
+                    role = str(el.get("role") or "").lower()
+                    if tag in ("input", "textarea", "select"):
+                        continue
+                    el_blob = " ".join(str(el.get(k) or "") for k in ("text", "aria_label", "label", "title", "selector")).lower()
+                    if any(b in el_blob for b in ("search mail", "compose", "reply", "forward", "delete", "archive", "trash", "sign out")):
+                        continue
+                    if tag in ("tr", "td", "span", "div") or role in ("row", "option", "listitem", "link"):
+                        score = sum(1 for tok in desired_tokens if tok in el_blob)
+                        if score > best_score:
+                            best_score = score
+                            best_el = el
+                if best_el and (best_score > 0 or not desired_tokens):
+                    return BrowserAction(
+                        action=ActionType.CLICK,
+                        element_id=best_el.get("index"),
+                        selector=best_el.get("selector"),
+                        text=best_el.get("text") or "Open email",
+                        milestone_id=ms_id,
+                        reasoning=f"Opening the matching email thread: {(best_el.get('text') or '')[:80]}",
+                    )
+
+            if extract_count < 2:
+                return BrowserAction(
+                    action=ActionType.EXTRACT,
+                    milestone_id=ms_id,
+                    reasoning="Extracting the full body contents of the opened email for summarization.",
+                    extracted_data={"task_goal": goal, "url": page_info.get("url")},
+                )
+            return BrowserAction(
+                action=ActionType.FINISH,
+                milestone_id=ms_id,
+                reasoning="Could not extract full email body after opening/extracting attempts; finalizing with observed status.",
+                extracted_data={"status": "Incomplete", "url": page_info.get("url"), "total_steps": step_number},
+            )
+
+        if is_email_read_task and is_on_mail and not needs_search_first:
+            formatted_emails = format_email_table_output(goal, extracted_data)
+            extract_count = sum(1 for h in trajectory_history if h.get("action") == "extract")
+            has_usable_emails = _has_usable_email_rows(formatted_emails)
+            if not has_usable_emails and extract_count < 2:
+                return BrowserAction(
+                    action=ActionType.EXTRACT,
+                    milestone_id=ms_id,
+                    reasoning=f"Reading and extracting visible emails from the inbox for milestone: {(active_milestone or {}).get('title', 'Extract emails')}",
+                    extracted_data={
+                        "task_goal": goal,
+                        "url": page_info.get("url"),
+                    },
+                )
+            else:
+                finish_payload: Dict[str, Any] = {
+                    "task_goal": goal,
+                    "url": page_info.get("url"),
+                    "status": "Success" if has_usable_emails else "Incomplete",
+                    "total_steps": step_number,
+                }
+                if formatted_emails:
+                    finish_payload.update({
+                        "emails": formatted_emails["rows"],
+                        "row_count": formatted_emails["row_count"],
+                        "columns": formatted_emails["columns"],
+                        "markdown_table": formatted_emails["markdown_table"],
+                    })
+                return BrowserAction(
+                    action=ActionType.FINISH,
+                    milestone_id=ms_id,
+                    reasoning="Successfully extracted and formatted the requested recent email details into a table."
+                    if has_usable_emails
+                    else "Completed extraction attempts; finalizing with observed inbox status.",
+                    extracted_data=finish_payload,
+                )
 
         # ── Step 2: Handle Click / Interaction requests ───────────────────
         # If the user goal requested a click action and it hasn't been executed yet:
@@ -4310,12 +5138,13 @@ Return ONLY this JSON object with a real JSON boolean:
         # ── Step 3: Navigation verification / Finish ──
         # DOM inspection above is internal state collection, not user-requested extraction.
         is_nav_or_generic = intent.get("category_key") in ("navigation", "generic")
+        affirmative_goal_lower = clean_negations(goal or "").lower()
         has_non_upload_drive_ops = _has_keyword(
-            goal_lower,
+            affirmative_goal_lower,
             ["rename", "delete", "remove", "trash", "move", "copy", "download", "share", "star", "archive", "restore"],
         )
         has_upload_intent = has_non_upload_drive_ops or _has_keyword(
-            goal_lower,
+            affirmative_goal_lower,
             [
                 "upload", "attach", "create", "make", "new folder", "mkdir",
                 "edit", "update", "modify", "change", "organize", "folder",
@@ -5217,6 +6046,29 @@ Return ONLY this JSON object with a real JSON boolean:
                 press_enter=True,
                 reasoning=f"Entering query '{clean_query}' into search field and submitting.",
             )
+
+        # ── Step 4b: Email reading / Inbox extraction ─────────────────────
+        if intent.get("category_key") == "email_read":
+            if not has_extracted:
+                return BrowserAction(
+                    action=ActionType.EXTRACT,
+                    reasoning="Reading and extracting visible emails from the inbox.",
+                    extracted_data={
+                        "task_goal": goal,
+                        "url": page_info.get("url"),
+                    },
+                )
+            else:
+                return BrowserAction(
+                    action=ActionType.FINISH,
+                    reasoning="Successfully extracted and formatted visible email details.",
+                    extracted_data={
+                        "task_goal": goal,
+                        "url": page_info.get("url"),
+                        "status": "Success",
+                        "total_steps": step_number,
+                    },
+                )
 
         # ── Step 5: Extract after search ──────────────────────────────────
         if has_typed and not has_extracted:

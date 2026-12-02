@@ -854,8 +854,41 @@ async function handleBackendMessage(msg) {
         } catch (e) {}
         taskTabMap.delete(task_id);
         tabTaskMap.delete(tabId);
+        taskChildTabsMap.delete(task_id);
         await saveMappings();
       }
+      sendWsMessage({ id, task_id, type: "response", success: true });
+    } catch (err) {
+      sendWsMessage({ id, task_id, type: "response", success: false, error: err.message });
+    }
+    return;
+  }
+
+  // ── 2b. Release Task Mapping (keep tab open for user, free it for reuse) ──
+  if (type === "release_task") {
+    try {
+      taskLockStateMap.delete(task_id);
+      const tabId = taskTabMap.get(task_id);
+      const childSet = taskChildTabsMap.get(task_id);
+      if (tabId) {
+        taskTabMap.delete(task_id);
+        tabTaskMap.delete(tabId);
+        try {
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          if (tab && tab.url && !isRestrictedUrl(tab.url)) {
+            await applyTabLockState(tabId, "unlock_ui").catch(() => {});
+          }
+        } catch (e) {}
+      }
+      if (childSet) {
+        for (const cid of childSet) {
+          if (tabTaskMap.get(cid) === task_id) {
+            tabTaskMap.delete(cid);
+          }
+        }
+        taskChildTabsMap.delete(task_id);
+      }
+      await saveMappings();
       sendWsMessage({ id, task_id, type: "response", success: true });
     } catch (err) {
       sendWsMessage({ id, task_id, type: "response", success: false, error: err.message });
@@ -882,7 +915,14 @@ async function handleBackendMessage(msg) {
   } catch (e) {
     taskTabMap.delete(task_id);
     tabTaskMap.delete(tabId);
+    taskChildTabsMap.delete(task_id);
+    taskLockStateMap.delete(task_id);
     await saveMappings();
+    sendWsMessage({
+      type: "tab_closed",
+      task_id,
+      tab_id: tabId,
+    });
     sendWsMessage({
       id,
       task_id,

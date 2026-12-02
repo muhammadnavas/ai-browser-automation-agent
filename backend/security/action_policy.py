@@ -169,8 +169,98 @@ class DeterministicActionPolicy:
                     user_msg = get_security_user_message(SecurityEventType.GOAL_BLOCKED)
                     return PolicyDecision.BLOCK, f"Action blocked by policy: {user_msg}"
 
-        # 5. Destructive actions check
-        action_text_combined = f"{action.text or ''} {action.selector or ''} {action_name}".lower()
+        # 5. Read-only email & destructive actions safeguard
+        import re as _re
+        goal_lower = str(task_goal or "").lower()
+        stripped_goal = _re.sub(
+            r"\b(?:do not|don't|never|without)\b[^.;\n]*",
+            " ",
+            goal_lower,
+        )
+        is_explicit_readonly_email = (
+            bool(
+                _re.search(
+                    r"\b(?:do not|don't|never)\b[^.;\n]{0,80}\b(?:send|delete|trash|archive|discard|reply|forward|modify)\b",
+                    goal_lower,
+                )
+            )
+            or any(phrase in goal_lower for phrase in ("read-only", "read only"))
+            or (
+                bool(_re.search(r"\b(?:email|emails|inbox|gmail|webmail|mail)\b", goal_lower))
+                and bool(
+                    _re.search(
+                        r"\b(?:read|extract|list|get|check|report|summarize|search|find|return|filter|matching)\b",
+                        stripped_goal,
+                    )
+                )
+                and not bool(_re.search(r"\b(?:compose|write|send|draft|reply|forward|delete|trash|archive)\b", stripped_goal))
+            )
+        )
+        action_text_combined = f"{action.text or ''} {action.selector or ''} {action.reasoning or ''} {action_name}".lower()
+        if is_explicit_readonly_email and action_type in (
+            ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK,
+            ActionType.FILL, ActionType.TYPE_TEXT, ActionType.PRESS, ActionType.PRESS_KEY,
+        ):
+            if _re.search(r"\b(send|delete|trash|archive|discard|reply|forward|compose|mark\s+as\s+read|mark\s+as\s+unread|report\s+spam)\b", action_text_combined):
+                violations = self.record_violation(task_id)
+                audit_logger.record_event(
+                    event_type="readonly_email_mutation_blocked",
+                    task_id=task_id,
+                    details={"action": action_name, "snippet": action_text_combined[:100], "violation_count": violations},
+                )
+                return PolicyDecision.BLOCK, "Action blocked by policy: Read-only email tasks cannot send, delete, archive, or modify messages."
+
+            forbids_opening_emails = bool(
+                _re.search(
+                    r"\b(?:do not|don't|never|without)\b[^.;\n]{0,40}\bopen(?:ing)?\b[^.;\n]{0,30}\b(?:individual\s+|any\s+)?emails?\b",
+                    goal_lower,
+                )
+            )
+            sel_l = str(action.selector or "").lower()
+            is_search_target = any(
+                tok in f"{sel_l} {action_text_combined}"
+                for tok in ("input[name=\"q\"]", "searchbox", "search mail", "search email", "search box", "search bar", "search query")
+            )
+            is_email_row_open = (
+                not is_search_target
+                and any(
+                    tok in f"{sel_l} {action_text_combined}"
+                    for tok in (
+                        "tr.za", "tr.", "role=\"row\"", "[data-convid]", "[role=\"option\"]",
+                        "span.bog", "span.y6", "data-thread-id",
+                        "open email", "open message", "open the email", "email row",
+                    )
+                )
+            )
+            if forbids_opening_emails and is_email_row_open:
+                violations = self.record_violation(task_id)
+                audit_logger.record_event(
+                    event_type="readonly_email_open_blocked",
+                    task_id=task_id,
+                    details={"action": action_name, "snippet": action_text_combined[:100], "violation_count": violations},
+                )
+                return PolicyDecision.BLOCK, "Action blocked by policy: Task forbids opening individual emails."
+
+            forbids_links = bool(
+                _re.search(r"\b(?:do not|don't|never|without)\b[^.;\n]{0,40}\b(?:click|open|follow)\b[^.;\n]{0,25}\blinks?\b", goal_lower)
+            )
+            if forbids_links and action_type in (ActionType.CLICK, ActionType.DOUBLE_CLICK):
+                is_external_link = (
+                    ("a[href" in sel_l)
+                    or ("http://" in action_text_combined)
+                    or ("https://" in action_text_combined)
+                    or ("unsubscribe" in action_text_combined)
+                    or any(tok in str(action.reasoning or "").lower() for tok in ("click link", "open link", "follow link", "external link", "hyperlink"))
+                )
+                if is_external_link and not is_email_row_open and not is_search_target:
+                    violations = self.record_violation(task_id)
+                    audit_logger.record_event(
+                        event_type="readonly_email_link_blocked",
+                        task_id=task_id,
+                        details={"action": action_name, "snippet": action_text_combined[:100], "violation_count": violations},
+                    )
+                    return PolicyDecision.BLOCK, "Action blocked by policy: Task forbids clicking links inside emails."
+
         if any(keyword in action_text_combined for keyword in DESTRUCTIVE_ACTION_KEYWORDS):
             audit_logger.record_event(
                 event_type="destructive_action_requires_approval",
@@ -178,6 +268,18 @@ class DeterministicActionPolicy:
                 details={"action": action_name, "snippet": action_text_combined[:100]},
             )
             return PolicyDecision.REQUIRE_APPROVAL, "High-impact destructive action requires explicit human approval."
+
+        import re as _re
+        if action_type in (ActionType.CLICK, ActionType.PRESS, ActionType.PRESS_KEY) and _re.search(
+            r"\b(send\s+email|send\s+message|delete\s+email|delete\s+message|discard\s+draft|move\s+to\s+trash)\b",
+            action_text_combined,
+        ):
+            audit_logger.record_event(
+                event_type="email_mutation_requires_approval",
+                task_id=task_id,
+                details={"action": action_name, "snippet": action_text_combined[:100]},
+            )
+            return PolicyDecision.REQUIRE_APPROVAL, "Sending or deleting email messages requires explicit human approval."
 
         # Action is permitted
         return PolicyDecision.ALLOW, "Action permitted by deterministic security policy."

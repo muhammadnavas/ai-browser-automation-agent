@@ -34,7 +34,19 @@ from models.schemas import (
 from browser.extension_adapter import ExtensionBrowserAdapter, extension_manager
 from browser.controller import BrowserController
 from browser.security import validate_url_security
-from agents.planner import AIAgentPlanner, domains_match, extract_target_url
+from agents.planner import (
+    AIAgentPlanner,
+    clean_negations,
+    domains_match,
+    extract_requested_email_fields,
+    extract_target_url,
+    extract_requested_email_limit,
+    format_email_table_output,
+    is_email_open_and_summarize_goal,
+    is_email_read_or_search_goal,
+    is_missing_email_field,
+    _extract_opened_email_record,
+)
 from agents.subagents import SubagentSpec, SubagentBatchResult, subagent_orchestrator
 from agents.browser_subagents import register_browser_subagents, close_parent_form_review_tabs
 
@@ -1179,6 +1191,7 @@ class TaskManager:
             step_num = max(1, int(task.current_step or 0) + 1) if restored_checkpoint else 1
             consecutive_failures = 0
             consecutive_no_progress = 0
+            tab_reopen_attempts = 0
             last_no_progress_fingerprint = None
             task.plan_status = "executing"
             self.cancel_events[task_id] = asyncio.Event()
@@ -1219,11 +1232,52 @@ class TaskManager:
                     break
 
                 if use_extension and task_id in controller.manager.closed_tasks:
-                    logger.warning(f"Task {task_id} stopping: Chrome tab was closed by user.")
-                    task.status = TaskStatus.CANCELLED
-                    task.plan_status = "cancelled"
-                    task.error = "Chrome tab was closed by the user."
-                    break
+                    user_closed = task_id in getattr(controller.manager, "user_closed_tasks", set())
+                    task_intent_top = planner._analyze_task_intent(req.goal)
+                    safe_reopen_task = task_intent_top.get("category_key") in ("email_read", "search_extraction", "navigation")
+                    reopen_url = (
+                        getattr(controller, "current_url", None)
+                        or effective_start_url
+                        or getattr(task, "url", None)
+                        or extract_target_url(req.goal)
+                    )
+                    if (
+                        not user_closed
+                        and safe_reopen_task
+                        and tab_reopen_attempts < 1
+                        and not self._is_cancelled(task_id)
+                        and hasattr(controller, "reopen_tab")
+                        and reopen_url
+                        and str(reopen_url) != "about:blank"
+                    ):
+                        try:
+                            await controller.reopen_tab(str(reopen_url))
+                            tab_reopen_attempts += 1
+                            consecutive_failures = 0
+                            logger.warning(
+                                "Task %s recovered unexpectedly closed Chrome tab by reopening %s (attempt %d/1).",
+                                task_id,
+                                reopen_url,
+                                tab_reopen_attempts,
+                            )
+                        except Exception as reopen_exc:
+                            logger.error("Task %s closed-tab reopen recovery failed: %s", task_id, reopen_exc)
+                            task.status = TaskStatus.FAILED
+                            task.plan_status = "failed"
+                            task.error = f"Chrome tab closed and recovery failed: {reopen_exc}"
+                            break
+                    elif user_closed:
+                        logger.warning(f"Task {task_id} stopping: Chrome tab was closed by user.")
+                        task.status = TaskStatus.CANCELLED
+                        task.plan_status = "cancelled"
+                        task.error = "Chrome tab was closed by the user."
+                        break
+                    else:
+                        logger.error(f"Task {task_id} stopping: Chrome tab recovery exhausted.")
+                        task.status = TaskStatus.FAILED
+                        task.plan_status = "failed"
+                        task.error = "Chrome tab for task was closed and recovery was exhausted."
+                        break
 
                 # ── Guard: exit cleanly if cancellation was requested ──
                 if self._is_cancelled(task_id):
@@ -1234,6 +1288,48 @@ class TaskManager:
                 #    Retry once if content script not yet injected (tab just opened)
                 page_info = await controller.parse_interactive_elements()
                 task_log.dom_snapshot(step_num, page_info)
+                if page_info.get("inspection_error"):
+                    from browser.recovery import classify_browser_error
+                    insp_reason = str(page_info.get("inspection_error_reason") or "")
+                    if classify_browser_error(insp_reason) == "tab_closed":
+                        user_closed = use_extension and task_id in getattr(controller.manager, "user_closed_tasks", set())
+                        task_intent_insp = planner._analyze_task_intent(req.goal)
+                        safe_reopen_task = task_intent_insp.get("category_key") in ("email_read", "search_extraction", "navigation")
+                        reopen_url = (
+                            getattr(controller, "current_url", None)
+                            or effective_start_url
+                            or getattr(task, "url", None)
+                            or extract_target_url(req.goal)
+                        )
+                        if (
+                            use_extension
+                            and not user_closed
+                            and safe_reopen_task
+                            and tab_reopen_attempts < 1
+                            and not self._is_cancelled(task_id)
+                            and hasattr(controller, "reopen_tab")
+                            and reopen_url
+                            and str(reopen_url) != "about:blank"
+                        ):
+                            try:
+                                await controller.reopen_tab(str(reopen_url))
+                                tab_reopen_attempts += 1
+                                page_info = await controller.parse_interactive_elements()
+                                task_log.dom_snapshot(step_num, page_info)
+                            except Exception as reopen_exc:
+                                task.status = TaskStatus.FAILED
+                                task.plan_status = "failed"
+                                task.error = f"Chrome tab closed and recovery failed: {reopen_exc}"
+                                task.updated_at = time.time()
+                                await self.broadcast_task_update(task_id)
+                                break
+                        else:
+                            task.status = TaskStatus.FAILED
+                            task.plan_status = "failed"
+                            task.error = f"Chrome tab for task {task_id} was closed ({insp_reason or 'recovery exhausted'})."
+                            task.updated_at = time.time()
+                            await self.broadcast_task_update(task_id)
+                            break
                 if page_info.get("inspection_error"):
                     logger.warning(
                         "Task %s: live DOM inspection failed; retrying before making page or auth decisions",
@@ -1898,12 +1994,141 @@ class TaskManager:
                 # navigation, email, or form workflows into unsolicited extraction.
                 task_intent = planner._analyze_task_intent(req.goal)
                 explicit_extract_task = (
-                    task_intent.get("category_key") == "search_extraction"
+                    task_intent.get("category_key") in ("search_extraction", "email_read")
                     or any(
                         token in (req.goal or "").lower()
-                        for token in ("extract", "scrape", "summarize", "research", "compare", "collect data", "gather data")
+                        for token in (
+                            "extract", "scrape", "summarize", "research", "compare", "collect data",
+                            "gather data", "read", "report", "list", "get emails", "read emails",
+                            "check emails", "recent emails", "inbox"
+                        )
                     )
                 )
+                # Consecutive EXTRACT loop guard for email-read / extraction tasks:
+                # never repeat EXTRACT more than twice without intervening navigation/scroll.
+                if action.action == ActionType.EXTRACT and explicit_extract_task:
+                    consec_ext = 0
+                    for hist in reversed(trajectory_history or []):
+                        h_act = str(hist.get("action") or "").lower()
+                        if h_act == "extract":
+                            consec_ext += 1
+                        elif h_act == "wait":
+                            continue
+                        else:
+                            break
+                    if consec_ext >= 2:
+                        logger.warning(
+                            "Task %s step %s: stopping repeated EXTRACT loop (%d consecutive extractions); transitioning to FINISH.",
+                            task_id, step_num, consec_ext,
+                        )
+                        action = BrowserAction(
+                            action=ActionType.FINISH,
+                            milestone_id=action.milestone_id,
+                            reasoning="Maximum consecutive extraction attempts reached; finalizing task with observed results.",
+                            extracted_data={"status": "Incomplete"},
+                        )
+
+                # Read-only email task safety guard: distinguish authorized single-email opening
+                # (for reading/summarizing full body) from forbidden row opens, body link clicks,
+                # and mailbox mutations.
+                if (
+                    (task_intent.get("category_key") == "email_read" or is_email_read_or_search_goal(req.goal))
+                    and action.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK)
+                ):
+                    goal_l = (req.goal or "").lower()
+                    forbid_opening_emails = bool(
+                        re.search(
+                            r"\b(?:do not|don't|never|without)\b[^.;\n]{0,40}\bopen(?:ing)?\b[^.;\n]{0,30}\b(?:individual\s+|any\s+)?emails?\b",
+                            goal_l,
+                        )
+                    )
+                    allow_single_email_open = is_email_open_and_summarize_goal(req.goal) and not forbid_opening_emails
+                    forbid_links = bool(
+                        re.search(r"\b(?:do not|don't|never|without)\b[^.;\n]{0,40}\b(?:click|open|follow)\b[^.;\n]{0,25}\blinks?\b", goal_l)
+                    )
+                    target_desc = " ".join(
+                        str(v or "") for v in (action.selector, action.text, action.reasoning)
+                    ).lower()
+                    sel_lower = str(action.selector or "").lower()
+                    is_search_control = any(
+                        tok in target_desc for tok in ("input[name=\"q\"]", "searchbox", "search mail", "search email", "search box", "search bar", "search query")
+                    )
+                    is_mutation_click = bool(
+                        re.search(r"\b(send|delete|trash|archive|discard|reply|forward|compose|mark\s+as\s+read|mark\s+as\s+unread|report\s+spam)\b", target_desc)
+                    )
+                    is_row_open_click = (
+                        not is_search_control
+                        and not is_mutation_click
+                        and any(
+                            tok in target_desc
+                            for tok in (
+                                "tr.", "role=\"row\"", "[data-convid]", "[role=\"option\"]",
+                                "span.bog", "span.y6", "data-thread-id",
+                                "subject", "open email", "open message", "open the email",
+                                "click email", "email row", "thread",
+                            )
+                        )
+                    )
+                    is_link_click = (
+                        not is_search_control
+                        and not is_row_open_click
+                        and (
+                            "a[href" in sel_lower
+                            or "http://" in target_desc
+                            or "https://" in target_desc
+                            or any(tok in target_desc for tok in ("click link", "open link", "follow link", "external link", "hyperlink", "unsubscribe"))
+                        )
+                    )
+                    already_opened_email = bool(_extract_opened_email_record(task.extracted_data or []))
+
+                    if is_mutation_click:
+                        logger.warning(
+                            "Task %s step %s: blocking mailbox mutation click (%s) on read-only email task.",
+                            task_id, step_num, target_desc[:120],
+                        )
+                        action = BrowserAction(
+                            action=ActionType.FINISH,
+                            milestone_id=action.milestone_id,
+                            reasoning="Read-only email task cannot perform mailbox mutations (reply, forward, send, delete, archive, or modify).",
+                        )
+                    elif forbid_links and is_link_click:
+                        logger.warning(
+                            "Task %s step %s: blocking forbidden link click (%s).",
+                            task_id, step_num, target_desc[:120],
+                        )
+                        if already_opened_email:
+                            action = BrowserAction(
+                                action=ActionType.FINISH,
+                                milestone_id=action.milestone_id,
+                                reasoning="Email body already extracted and link clicking is forbidden; finalizing summary.",
+                            )
+                        else:
+                            action = BrowserAction(
+                                action=ActionType.EXTRACT,
+                                milestone_id=action.milestone_id,
+                                reasoning="Blocked link click; extract currently opened email content without clicking links.",
+                            )
+                    elif is_row_open_click and not allow_single_email_open:
+                        logger.warning(
+                            "Task %s step %s: blocking row click (%s) because opening individual emails is not permitted.",
+                            task_id, step_num, target_desc[:120],
+                        )
+                        action = BrowserAction(
+                            action=ActionType.FINISH,
+                            milestone_id=action.milestone_id,
+                            reasoning="Read-only email task cannot open individual emails or perform mutations; finalizing from inbox view.",
+                        )
+                    elif is_row_open_click and allow_single_email_open and already_opened_email and re.search(r"\b(?:only\s+(?:that|this|one)|one\s+email)\b", goal_l):
+                        logger.warning(
+                            "Task %s step %s: blocking additional email open because requested single email was already opened and extracted.",
+                            task_id, step_num,
+                        )
+                        action = BrowserAction(
+                            action=ActionType.FINISH,
+                            milestone_id=action.milestone_id,
+                            reasoning="Requested single email has already been opened and extracted; finalizing summary.",
+                        )
+
                 if action.action == ActionType.EXTRACT and not explicit_extract_task:
                     logger.warning(
                         "Suppressing unsolicited EXTRACT action for task %s (goal=%r)",
@@ -2918,6 +3143,43 @@ class TaskManager:
                                         "Task %s milestone %s completed with evidence: %s",
                                         task_id, active_node["id"], active_node["completion_evidence"],
                                     )
+                                    # When EXTRACT returns structured email records from a loaded inbox,
+                                    # advance any immediately following satisfied wait/extract milestones
+                                    # (stopping before final formatting/verification milestones).
+                                    has_extracted_emails = (
+                                        action.action == ActionType.EXTRACT
+                                        and isinstance(extracted_item, dict)
+                                        and bool(extracted_item.get("emails"))
+                                    )
+                                    if has_extracted_emails:
+                                        for follow_node in graph:
+                                            if int(follow_node.get("index", 0)) <= active_idx or follow_node.get("id") in completed_ids:
+                                                continue
+                                            follow_title = str(follow_node.get("title") or "").lower()
+                                            if any(kw in follow_title for kw in ("format", "table", "verify the final", "verify all", "final output")):
+                                                break
+                                            try:
+                                                follow_ver = await planner.verify_milestone_completion(
+                                                    goal=req.goal,
+                                                    milestone=follow_node,
+                                                    action=action,
+                                                    page_info=milestone_page,
+                                                    trajectory_history=trajectory_history,
+                                                )
+                                            except Exception:
+                                                follow_ver = {"complete": False}
+                                            if follow_ver.get("complete") is True:
+                                                completed_ids.add(follow_node["id"])
+                                                follow_node["status"] = "completed"
+                                                follow_node["completion_evidence"] = str(follow_ver.get("evidence") or "")[:500]
+                                                follow_node["last_verification"] = {
+                                                    "complete": True,
+                                                    "evidence": follow_node["completion_evidence"],
+                                                    "action_step": step_num,
+                                                    "verified_at": time.time(),
+                                                }
+                                            else:
+                                                break
                             metadata["completed_milestone_ids"] = sorted(
                                 completed_ids,
                                 key=lambda value: int(str(value).lstrip("m") or 0),
@@ -3133,6 +3395,62 @@ class TaskManager:
                         if not task.error:
                             task.error = exec_description or "Task outcome could not be verified."
                         break
+
+                    from browser.recovery import classify_browser_error
+                    if classify_browser_error(exec_description) == "tab_closed":
+                        user_closed = use_extension and task_id in getattr(controller.manager, "user_closed_tasks", set())
+                        if self._is_cancelled(task_id) or user_closed:
+                            task.status = TaskStatus.CANCELLED
+                            task.plan_status = "cancelled"
+                            task.error = "Chrome tab was closed by the user."
+                            break
+
+                        safe_reopen_action = action.action in (
+                            ActionType.NAVIGATE,
+                            ActionType.EXTRACT,
+                            ActionType.WAIT,
+                            ActionType.SCROLL,
+                            ActionType.SCROLL_TO,
+                            ActionType.SCREENSHOT,
+                        )
+                        reopen_url = (
+                            getattr(controller, "current_url", None)
+                            or effective_start_url
+                            or getattr(task, "url", None)
+                            or extract_target_url(req.goal)
+                        )
+                        if (
+                            use_extension
+                            and safe_reopen_action
+                            and tab_reopen_attempts < 1
+                            and hasattr(controller, "reopen_tab")
+                            and reopen_url
+                            and str(reopen_url) != "about:blank"
+                        ):
+                            try:
+                                await controller.reopen_tab(str(reopen_url))
+                                tab_reopen_attempts += 1
+                                consecutive_failures = 0
+                                logger.warning(
+                                    "Task %s recovered from closed-tab failure on %s by reopening %s (attempt %d/1).",
+                                    task_id,
+                                    action.action.value,
+                                    reopen_url,
+                                    tab_reopen_attempts,
+                                )
+                                step_num += 1
+                                continue
+                            except Exception as reopen_exc:
+                                logger.error("Task %s closed-tab recovery failed: %s", task_id, reopen_exc)
+                                task.status = TaskStatus.FAILED
+                                task.plan_status = "failed"
+                                task.error = f"Chrome tab recovery exhausted: {reopen_exc}"
+                                break
+                        else:
+                            task.status = TaskStatus.FAILED
+                            task.plan_status = "failed"
+                            task.error = f"Chrome tab recovery exhausted: {exec_description}"
+                            break
 
                     # Replan only after a recoverable failure. Ambiguous side effects
                     # are stopped above and must never be automatically retried.
@@ -3957,6 +4275,274 @@ class TaskManager:
         # action-specific evidence that the extension does not consistently expose.
         return True, f"{action_type.value} accepted; no deterministic extension postcondition is available."
 
+    @staticmethod
+    def _build_verification_extracted_summary(task: TaskResponse) -> List[Any]:
+        """Build bounded verification evidence that preserves structured records (e.g., emails and tables)."""
+        extracted_summary: List[Any] = []
+        for d in (task.extracted_data or []):
+            if isinstance(d, dict):
+                # Formatted flat row records (e.g. sender_name / subject / date_time)
+                if any(k in d for k in ("sender_name", "sender", "subject", "date_time")):
+                    extracted_summary.append({
+                        k: d.get(k)
+                        for k in ("sender_name", "sender", "sender_email", "subject", "date_time", "date", "timestamp")
+                        if d.get(k) is not None
+                    })
+                    continue
+
+                summary_dict: Dict[str, Any] = {
+                    k: v
+                    for k, v in d.items()
+                    if k in ("title", "url", "source_url", "name", "price", "status", "row_count", "columns", "markdown_table")
+                }
+                if "headings" in d and isinstance(d["headings"], list):
+                    summary_dict["headings_count"] = len(d["headings"])
+                if "paragraphs" in d and isinstance(d["paragraphs"], list):
+                    summary_dict["paragraphs_count"] = len(d["paragraphs"])
+                if "emails" in d and isinstance(d["emails"], list):
+                    summary_dict["emails_count"] = len(d["emails"])
+                    summary_dict["emails"] = d["emails"][:10]
+                if "rows" in d and isinstance(d["rows"], list):
+                    summary_dict["rows_count"] = len(d["rows"])
+                    summary_dict["rows"] = d["rows"][:10]
+                extracted_summary.append(summary_dict)
+            elif isinstance(d, list):
+                extracted_summary.append(f"List of {len(d)} items")
+            else:
+                extracted_summary.append(str(d)[:100])
+        return extracted_summary
+
+    @staticmethod
+    def _validate_email_read_output(
+        task: TaskResponse, curr_url: str = "", page_text: str = ""
+    ) -> Optional[Tuple[bool, str]]:
+        """Validate that an email-reading or email-search goal produced complete, non-placeholder rows and formatted final output."""
+        goal_lower = (task.goal or "").lower()
+        affirmative_lower = clean_negations(task.goal or "").lower()
+        if not is_email_read_or_search_goal(task.goal):
+            return None
+
+        extracted_items = task.extracted_data or []
+        if not extracted_items and hasattr(task, "context"):
+            extracted_items = getattr(task.context, "extracted_data", []) or getattr(task.context, "extracted_snippets", [])
+
+        final_output = (
+            (task.plan_metadata or {}).get("final_output")
+            if isinstance(getattr(task, "plan_metadata", None), dict)
+            else None
+        )
+
+        # Single-email open & summarize tasks must verify that the full email body was
+        # actually extracted and summarized (never just an inbox snippet or navigation).
+        if is_email_open_and_summarize_goal(task.goal):
+            opened_rec = _extract_opened_email_record(extracted_items)
+            if not opened_rec:
+                step_extracts = [
+                    s.extracted_data for s in (getattr(task, "steps", None) or [])
+                    if s.action == ActionType.EXTRACT and s.extracted_data
+                ]
+                opened_rec = _extract_opened_email_record(step_extracts)
+            body_chars = (
+                int(final_output.get("body_char_count") or 0)
+                if isinstance(final_output, dict) and final_output.get("body_char_count") is not None
+                else len(str((opened_rec or {}).get("body") or "").strip())
+            )
+            if body_chars <= 0:
+                return (
+                    False,
+                    f"Task outcome not verified: Email body was not extracted from the opened email for '{task.goal}'.",
+                )
+            summary_bullets = (
+                final_output.get("bullet_points")
+                if isinstance(final_output, dict) and isinstance(final_output.get("bullet_points"), list)
+                else []
+            )
+            summary_text = (
+                str(final_output.get("summary") or "").strip()
+                if isinstance(final_output, dict)
+                else ""
+            )
+            if not summary_bullets and not summary_text:
+                return (
+                    False,
+                    f"Task outcome not verified: Email body was read, but no grounded summary output was produced for '{task.goal}'.",
+                )
+            sender_val = (
+                (final_output.get("sender_name") if isinstance(final_output, dict) else None)
+                or (opened_rec or {}).get("sender_name")
+                or (opened_rec or {}).get("sender")
+                or (opened_rec or {}).get("sender_email")
+                or ""
+            )
+            if sender_val and is_missing_email_field(sender_val, field="sender"):
+                return (
+                    False,
+                    "Task outcome not verified: Opened email summary contains placeholder sender data.",
+                )
+            return True, f"Outcome verified: Opened email read ({body_chars} chars) and summarized into {len(summary_bullets) or 1} point(s)."
+        flat_rows = [
+            it for it in (extracted_items if isinstance(extracted_items, list) else [])
+            if isinstance(it, dict)
+            and any(k in it for k in ("sender_name", "sender", "subject", "date_time"))
+        ]
+        raw_email_lists = [
+            it["emails"] for it in (extracted_items if isinstance(extracted_items, list) else [])
+            if isinstance(it, dict) and isinstance(it.get("emails"), list)
+        ]
+
+        candidate_rows: List[Dict[str, Any]] = []
+        if isinstance(final_output, dict) and isinstance(final_output.get("rows"), list):
+            candidate_rows = [r for r in final_output["rows"] if isinstance(r, dict)]
+        elif flat_rows:
+            candidate_rows = flat_rows
+        elif raw_email_lists:
+            candidate_rows = [r for lst in raw_email_lists for r in lst if isinstance(r, dict)]
+
+        if not candidate_rows:
+            page_lower = str(page_text or "").lower()
+            empty_phrases = (
+                "your inbox is empty",
+                "your primary tab is empty",
+                "no conversations in",
+                "no conversations matched",
+                "no new emails",
+                "no emails found",
+                "no matching emails",
+                "no messages matched",
+                "didn't match any messages",
+                "no results found",
+                "nothing in inbox",
+                "nothing in primary",
+                "0 messages",
+                "0 emails",
+                "inbox is empty",
+                "no mail",
+            )
+            has_extract_evidence = any(
+                s.action == ActionType.EXTRACT for s in (getattr(task, "steps", None) or [])
+            ) or bool(extracted_items)
+            if has_extract_evidence and any(phrase in page_lower for phrase in empty_phrases):
+                return (
+                    True,
+                    f"Outcome verified: Inbox at {curr_url} appears empty (0 emails present).",
+                )
+            return (
+                False,
+                f"Extraction failed: No email records were produced for '{task.goal}'.",
+            )
+
+        requested_fields = set(extract_requested_email_fields(task.goal))
+        wants_sender = "sender_name" in requested_fields
+        wants_sender_email = "sender_email" in requested_fields
+        wants_subject = "subject" in requested_fields
+        wants_date = "date_time" in requested_fields
+        wants_snippet = "snippet" in requested_fields
+
+        missing_sender_count = 0
+        missing_sender_email_count = 0
+        missing_subject_count = 0
+        missing_date_count = 0
+        missing_snippet_count = 0
+        valid_rows: List[Dict[str, Any]] = []
+
+        for row in candidate_rows:
+            sender_val = row.get("sender_name") or row.get("sender") or row.get("from") or row.get("sender_email") or ""
+            sender_email_val = row.get("sender_email") or ""
+            subject_val = row.get("subject") or ""
+            date_val = row.get("date_time") or row.get("date") or row.get("timestamp") or row.get("time") or ""
+            snippet_val = row.get("snippet") or ""
+
+            s_missing = wants_sender and is_missing_email_field(sender_val, field="sender")
+            se_missing = wants_sender_email and is_missing_email_field(sender_email_val, field="sender_email")
+            subj_missing = wants_subject and is_missing_email_field(subject_val, field="subject")
+            d_missing = wants_date and is_missing_email_field(date_val, field="date_time")
+            snip_missing = wants_snippet and not str(snippet_val).strip()
+
+            if s_missing:
+                missing_sender_count += 1
+            if se_missing:
+                missing_sender_email_count += 1
+            if subj_missing:
+                missing_subject_count += 1
+            if d_missing:
+                missing_date_count += 1
+            if snip_missing:
+                missing_snippet_count += 1
+            if not (s_missing or se_missing or subj_missing or d_missing or snip_missing):
+                valid_rows.append(row)
+
+        if (
+            missing_sender_count > 0
+            or missing_sender_email_count > 0
+            or missing_subject_count > 0
+            or missing_date_count > 0
+            or missing_snippet_count > 0
+            or not valid_rows
+        ):
+            missing_parts = []
+            if missing_sender_count > 0:
+                missing_parts.append(f"sender name missing/placeholder for {missing_sender_count}/{len(candidate_rows)}")
+            if missing_sender_email_count > 0:
+                missing_parts.append(f"sender email missing for {missing_sender_email_count}/{len(candidate_rows)}")
+            if missing_subject_count > 0:
+                missing_parts.append(f"subject missing/placeholder for {missing_subject_count}/{len(candidate_rows)}")
+            if missing_date_count > 0:
+                missing_parts.append(f"date/time missing for {missing_date_count}/{len(candidate_rows)}")
+            if missing_snippet_count > 0:
+                missing_parts.append(f"snippet missing for {missing_snippet_count}/{len(candidate_rows)}")
+            detail = "; ".join(missing_parts) or "required email fields missing"
+            return (
+                False,
+                f"Task outcome not verified: Email extraction returned incomplete data ({detail}).",
+            )
+
+        requested_count = extract_requested_email_limit(task.goal)
+        wants_table = (
+            any(w in goal_lower for w in ("table", "structured", "for each result", "formatted"))
+            or (
+                bool(re.search(r"\b(?:search|find|filter|matching)\b", affirmative_lower))
+                and bool(re.search(r"\b(?:return|list|show|report)\b", affirmative_lower))
+            )
+        )
+        if wants_table:
+            has_table_output = (
+                (
+                    isinstance(final_output, dict)
+                    and bool(final_output.get("markdown_table"))
+                    and isinstance(final_output.get("rows"), list)
+                    and len(final_output["rows"]) > 0
+                )
+                or (
+                    bool(flat_rows)
+                    and len(flat_rows) == len(extracted_items)
+                    and (not requested_count or len(flat_rows) <= requested_count)
+                )
+            )
+            if not has_table_output:
+                return (
+                    False,
+                    f"Task outcome not verified: Email records were extracted, but the requested formatted table output was not produced for '{task.goal}'.",
+                )
+
+        if requested_count:
+            total_available = (
+                int(final_output.get("total_extracted"))
+                if isinstance(final_output, dict) and final_output.get("total_extracted") is not None
+                else len(valid_rows)
+            )
+            if total_available >= requested_count and wants_table and len(valid_rows) != requested_count:
+                return (
+                    False,
+                    f"Task outcome not verified: Expected {requested_count} formatted email rows in the final table, got {len(valid_rows)}.",
+                )
+            if total_available >= requested_count and len(valid_rows) < requested_count:
+                return (
+                    False,
+                    f"Extraction incomplete: Expected {requested_count} email records, found only {len(valid_rows)}.",
+                )
+
+        return True, f"Outcome verified: Successfully extracted and formatted {len(valid_rows)} emails from {curr_url}."
+
     async def _verify_goal_completion(
         self,
         controller,
@@ -3992,19 +4578,12 @@ class TaskManager:
                     if item.get(key) is not None
                 })
 
-        extracted_summary = []
-        for d in (task.extracted_data or []):
-            if isinstance(d, dict):
-                summary_dict = {k: v for k, v in d.items() if k in ("title", "url", "source_url", "name", "price", "status")}
-                if "headings" in d and isinstance(d["headings"], list):
-                    summary_dict["headings_count"] = len(d["headings"])
-                if "paragraphs" in d and isinstance(d["paragraphs"], list):
-                    summary_dict["paragraphs_count"] = len(d["paragraphs"])
-                extracted_summary.append(summary_dict)
-            elif isinstance(d, list):
-                extracted_summary.append(f"List of {len(d)} items")
-            else:
-                extracted_summary.append(str(d)[:100])
+        extracted_summary = self._build_verification_extracted_summary(task)
+        final_output = (
+            (task.plan_metadata or {}).get("final_output")
+            if isinstance(getattr(task, "plan_metadata", None), dict)
+            else None
+        )
 
         evidence = {
             "goal": task.goal,
@@ -4016,8 +4595,17 @@ class TaskManager:
                 "interactive_elements": elements,
             },
             "extracted_data": extracted_summary,
+            "final_output": final_output,
             "recent_actions": trajectory_history[-12:],
         }
+
+        email_validation = self._validate_email_read_output(
+            task,
+            curr_url=str(evidence["final_page"]["url"] or ""),
+            page_text=str(page_info.get("page_text") or ""),
+        )
+        if email_validation is not None and not email_validation[0]:
+            return email_validation
 
         model_unavailable_reason = None
 
@@ -4092,6 +4680,76 @@ Task evidence:
             model_reason=model_unavailable_reason,
         )
 
+    @staticmethod
+    def _extract_affirmative_interactive_words(goal: str, target_url: str = "") -> Set[str]:
+        """
+        Extract affirmative (non-negated) action/interactive words from a user goal.
+
+        Negated instructions (such as "do not click anything", "don't click", "without clicking")
+        are masked out so they are not treated as requested user interactions when verifying
+        pure navigation goals.
+        """
+        if not goal:
+            return set()
+
+        text = goal
+
+        # 1. Mask URLs in the text so path segments (e.g. /search, /click, /file) are not treated as actions
+        text = re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+        if target_url:
+            cleaned_target = re.escape(target_url.strip())
+            text = re.sub(cleaned_target, " ", text, flags=re.IGNORECASE)
+
+        # 2. Mask common non-interactive idioms like "make sure", "make certain"
+        text = re.sub(r"\bmake\s+(?:sure|certain)\b", " ensure ", text, flags=re.IGNORECASE)
+
+        # 3. Identify and mask negated clauses/spans.
+        # Negation cues: do not, don't, dont, does not, doesn't, did not, didn't, never,
+        # without, not to, no, avoid, refrain from, should not, shouldn't, must not, mustn't,
+        # cannot, can't
+        # A negation span continues until a clause boundary (punctuation) or a contrastive/sequential conjunction.
+        negation_pattern = re.compile(
+            r"\b(?:"
+            r"do\s+not|don['’]?t|does\s+not|doesn['’]?t|did\s+not|didn['’]?t|"
+            r"never|without|not\s+to|avoid|refrain\s+from|"
+            r"should\s+not|shouldn['’]?t|must\s+not|mustn['’]?t|cannot|can['’]?t|"
+            r"no(?:\s+(?:further|more|other))?"
+            r")\b"
+            r".*?"
+            r"(?=[.;!?\n]|\b(?:but|however|yet|except|instead|then|and\s+then|after\s+that)\b|$)",
+            flags=re.IGNORECASE,
+        )
+        text_without_negations = negation_pattern.sub(" ", text)
+
+        # 4. Tokenize remaining text and compare with interactive vocabulary
+        words = set(re.findall(r"\w+", text_without_negations.lower()))
+
+        base_interactive_words = {
+            "fill", "submit", "register", "buy", "pay", "order", "purchase",
+            "upload", "attach", "create", "make", "mkdir", "rename", "delete",
+            "remove", "trash", "move", "copy", "share", "edit", "update",
+            "modify", "change", "organize", "download", "search", "find",
+            "extract", "scrape", "summarize", "compose", "draft", "send",
+            "reply", "forward", "click", "select", "book", "apply",
+            "star", "archive", "restore", "export", "import", "post", "publish",
+            "folder", "file", "press", "type", "enter", "input", "write",
+            "choose", "pick", "login", "signin", "signup", "checkout",
+            "comment", "like", "follow", "subscribe",
+        }
+
+        # Include common inflections (-ing, -ed, -s, -es)
+        all_interactive = set(base_interactive_words)
+        for w in base_interactive_words:
+            all_interactive.add(w + "s")
+            all_interactive.add(w + "es")
+            all_interactive.add(w + "ed")
+            all_interactive.add(w + "ing")
+            if w.endswith("e"):
+                all_interactive.add(w[:-1] + "ing")
+                all_interactive.add(w + "d")
+
+        return words & all_interactive
+
     def _verify_outcome_deterministic(
         self,
         task: TaskResponse,
@@ -4143,10 +4801,20 @@ Task evidence:
                 return True, f"Outcome verified: Multi-website research completed with {len(task.extracted_data)} extracted record(s)."
 
         # 3. Check Data Extraction / Summary Tasks
-        is_extraction_goal = any(kw in goal_lower for kw in (
-            "extract", "scrape", "collect", "gather", "summarize", "summary",
-            "find headlines", "get prices", "list of", "read article", "headlines", "quotes"
-        ))
+        is_report_goal = any(kw in goal_lower for kw in ("report", "pdf", "generate pdf", "excel", "xlsx", "csv"))
+        pdf_bytes = self._report_store.get(task.task_id) or task_archive.get_report(task.task_id)
+        has_report_artifact = bool(pdf_bytes and len(pdf_bytes) > 20)
+        has_report_link = bool(task.reports and any(k in task.reports for k in ("pdf", "xlsx", "csv")))
+
+        is_email_read_goal = is_email_read_or_search_goal(task.goal)
+        is_extraction_goal = (
+            task.task_id.startswith("research_")
+            or is_email_read_goal
+            or any(kw in goal_lower for kw in (
+                "extract", "scrape", "collect", "gather", "summarize", "summary",
+                "find headlines", "get prices", "list of", "read article", "headlines", "quotes"
+            ))
+        )
         has_extract_step = any(s.action == ActionType.EXTRACT for s in task.steps)
 
         extracted_items = task.extracted_data or []
@@ -4165,10 +4833,15 @@ Task evidence:
                     rec_count += 1
                     h = it.get("headings", [])
                     p = it.get("paragraphs", [])
+                    emails_data = it.get("emails", [])
                     if isinstance(h, list):
                         total_h += len(h)
                     if isinstance(p, list):
                         total_p += len(p)
+                    if isinstance(emails_data, list) and len(emails_data) > 0:
+                        rec_count += len(emails_data)
+                        detail_parts.append(f"{len(emails_data)} emails")
+                        substantive_data = True
                     txt = str(it.get("text") or it.get("content") or it.get("summary") or "")
                     text_len += len(txt)
                     non_meta = [k for k in it if k not in ("headings", "paragraphs", "title", "url", "status") and it[k]]
@@ -4193,11 +4866,18 @@ Task evidence:
                 if text_len > 0:
                     detail_parts.append(f"{text_len} chars text")
 
+        if is_email_read_goal:
+            email_validation = self._validate_email_read_output(
+                task, curr_url=curr_url, page_text=visible_text
+            )
+            if email_validation is not None:
+                return email_validation
+
         if is_extraction_goal or has_extract_step:
             if substantive_data:
                 summary_str = ", ".join(detail_parts) if detail_parts else "data records"
                 return True, f"Outcome verified: Successfully extracted {summary_str} from {curr_url}."
-            elif is_extraction_goal:
+            elif is_extraction_goal and not (is_report_goal and (has_report_artifact or has_report_link)):
                 return False, f"Extraction failed: No content or records were extracted for '{task.goal}'."
 
         # 4. Check Report Generation Goals
@@ -4225,18 +4905,8 @@ Task evidence:
             path_matches = (not target_path or target_path in curr_path or target_path == "/")
 
             if is_domain_match and path_matches and has_content and not ("chrome-error://" in curr_url or curr_url == "about:blank"):
-                goal_words = set(re.findall(r"\w+", goal_lower))
-                interactive_words = {
-                    "fill", "submit", "register", "buy", "pay", "order", "purchase",
-                    "upload", "attach", "create", "make", "mkdir", "rename", "delete",
-                    "remove", "trash", "move", "copy", "share", "edit", "update",
-                    "modify", "change", "organize", "download", "search", "find",
-                    "extract", "scrape", "summarize", "compose", "draft", "send",
-                    "reply", "forward", "click", "select", "book", "apply",
-                    "star", "archive", "restore", "export", "import", "post", "publish",
-                    "folder", "file",
-                }
-                if not (goal_words & interactive_words):
+                affirmative_interactive = self._extract_affirmative_interactive_words(task.goal, target_url)
+                if not affirmative_interactive:
                     return True, f"Outcome verified: Successfully navigated to {curr_url} (matching {target_url}) with page title '{page_title}'."
             elif not is_domain_match and curr_url and curr_url not in ("about:blank", ""):
                 return False, f"Navigation failed: Browser is at {curr_url}, which does not match requested target {target_url}."
@@ -4502,6 +5172,67 @@ Task evidence:
                     except Exception:
                         pass
                 elif action.action == ActionType.FINISH:
+                    task_intent_finish = planner._analyze_task_intent(task.goal)
+                    finalized_email_table = False
+                    if task_intent_finish.get("category_key") == "email_read" or is_email_read_or_search_goal(task.goal):
+                        source_extracts = list(task.extracted_data or [])
+                        if not source_extracts:
+                            source_extracts = [
+                                s.extracted_data for s in task.steps
+                                if s.action == ActionType.EXTRACT and s.extracted_data
+                            ]
+                        if is_email_open_and_summarize_goal(task.goal):
+                            opened_rec = _extract_opened_email_record(source_extracts)
+                            if not opened_rec:
+                                step_extracts = [
+                                    s.extracted_data for s in task.steps
+                                    if s.action == ActionType.EXTRACT and s.extracted_data
+                                ]
+                                opened_rec = _extract_opened_email_record(step_extracts)
+                            if opened_rec:
+                                summary_out = planner.summarize_opened_email(
+                                    task.goal, opened_rec, action.extracted_data
+                                )
+                                summary_row = {
+                                    "sender_name": summary_out["sender_name"],
+                                    "sender_email": summary_out["sender_email"],
+                                    "subject": summary_out["subject"],
+                                    "date_time": summary_out["date_time"],
+                                    "bullet_points": summary_out["bullet_points"],
+                                    "summary": summary_out["summary"],
+                                    "important_details": summary_out["important_details"],
+                                }
+                                task.extracted_data = [summary_row]
+                                task.plan_metadata = task.plan_metadata if isinstance(task.plan_metadata, dict) else {}
+                                task.plan_metadata["final_output"] = summary_out
+                                action.extracted_data = {
+                                    "status": "Success",
+                                    **summary_row,
+                                }
+                                finalized_email_table = True
+                        else:
+                            formatted_email_output = format_email_table_output(task.goal, source_extracts)
+                            if formatted_email_output and formatted_email_output.get("rows"):
+                                formatted_rows = formatted_email_output["rows"]
+                                task.extracted_data = list(formatted_rows)
+                                task.plan_metadata = task.plan_metadata if isinstance(task.plan_metadata, dict) else {}
+                                task.plan_metadata["final_output"] = {
+                                    "format": "table",
+                                    "columns": formatted_email_output["columns"],
+                                    "row_count": len(formatted_rows),
+                                    "total_extracted": formatted_email_output["total_extracted"],
+                                    "rows": formatted_rows,
+                                    "markdown_table": formatted_email_output["markdown_table"],
+                                }
+                                action.extracted_data = {
+                                    "status": "Success",
+                                    "row_count": len(formatted_rows),
+                                    "columns": formatted_email_output["columns"],
+                                    "emails": formatted_rows,
+                                    "markdown_table": formatted_email_output["markdown_table"],
+                                }
+                                finalized_email_table = True
+
                     verified, verification_message = await self._verify_goal_completion(controller, task, planner, trajectory_history)
                     if not verified:
                         task.status = TaskStatus.FAILED
@@ -4515,10 +5246,22 @@ Task evidence:
                     # existing primary verifier result; if it explicitly
                     # contradicts completion, fail closed.
                     try:
+                        verification_input: Dict[str, Any] = {
+                            "goal": task.goal,
+                            "use_parent_tab": True,
+                            "extracted_summary": self._build_verification_extracted_summary(task),
+                        }
+                        final_out = (
+                            (task.plan_metadata or {}).get("final_output")
+                            if isinstance(getattr(task, "plan_metadata", None), dict)
+                            else None
+                        )
+                        if final_out is not None:
+                            verification_input["final_output"] = final_out
                         verification_spec = SubagentSpec(
                             role="verification",
                             goal=f"Independently verify completion of: {task.goal}",
-                            input={"goal": task.goal, "use_parent_tab": True},
+                            input=verification_input,
                             timeout_seconds=45,
                         )
                         verification_batch = await self.run_subagent_batch(
@@ -4568,7 +5311,8 @@ Task evidence:
                         )
                     await controller.clear_badges()
                     if action.extracted_data:
-                        task.extracted_data.append(action.extracted_data)
+                        if not finalized_email_table:
+                            task.extracted_data.append(action.extracted_data)
                         extracted_item = action.extracted_data
                     if action.extracted_data and action.extracted_data.get("status") == "Failed":
                         task.status = TaskStatus.FAILED

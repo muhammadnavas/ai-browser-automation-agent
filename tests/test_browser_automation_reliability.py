@@ -53,18 +53,24 @@ def test_extension_acknowledges_navigation_actions_early():
         }
       },
       isConnected: true,
+      matches: () => true,
+      closest: () => mockElement,
+      querySelector: () => null,
+      querySelectorAll: () => [],
     };
 
     let mockWindow = {
-      location: { href: 'https://example.com/step1' },
+      location: { href: 'https://example.com/step1', hostname: 'example.com' },
       addEventListener: (type, fn) => { listeners[type] = fn; },
       removeEventListener: (type, fn) => { delete listeners[type]; },
       document: {
         querySelector: () => mockElement,
-        querySelectorAll: () => [],
+        querySelectorAll: () => [mockElement],
         getElementById: () => null,
+        elementFromPoint: () => mockElement,
         body: { appendChild: () => {} },
       },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
       requestAnimationFrame: (cb) => cb(),
     };
     mockWindow.top = mockWindow;
@@ -1155,4 +1161,177 @@ def test_content_filters_hidden_form_fields_and_dispatches_single_menuitem_click
     """
     res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
     assert res.returncode == 0, f"Content DOM filtering & click test failed: {res.stderr}\n{res.stdout}"
+
+
+def test_tab_closed_error_classification_and_no_blind_retry():
+    """Verify tab_closed errors classify deterministically and are not blindly retried by RetryPolicy."""
+    from browser.recovery import classify_browser_error, should_retry_browser_error
+
+    err1 = "Action EXTRACT failed: Chrome tab for task task-123 has been closed"
+    err2 = "No Chrome tab registered for task task-123."
+    assert classify_browser_error(err1) == "tab_closed"
+    assert classify_browser_error(err2) == "tab_closed"
+    assert should_retry_browser_error(err1) is False
+    assert should_retry_browser_error(err2) is False
+
+
+@pytest.mark.asyncio
+async def test_reopen_tab_isolates_concurrent_tasks_and_release_task_on_stop():
+    """reopen_tab and stop must only touch the owning task's state without disrupting concurrent tasks."""
+    from browser.extension_adapter import ExtensionManager, ExtensionBrowserAdapter
+
+    manager = ExtensionManager()
+    ws_a = MagicMock()
+    ws_b = MagicMock()
+    sent_commands = []
+
+    async def fake_send_a(msg):
+        sent_commands.append(("ws_a", msg))
+        if msg.get("type") == "create_tab":
+            asyncio.get_running_loop().call_soon(
+                lambda: asyncio.create_task(manager.handle_message(ws_a, {
+                    "id": msg["id"],
+                    "success": True,
+                    "data": {"tab_id": 201, "url": msg.get("url")},
+                }))
+            )
+        else:
+            asyncio.get_running_loop().call_soon(
+                lambda: asyncio.create_task(manager.handle_message(ws_a, {"id": msg["id"], "success": True, "data": {}}))
+            )
+
+    async def fake_send_b(msg):
+        sent_commands.append(("ws_b", msg))
+        asyncio.get_running_loop().call_soon(
+            lambda: asyncio.create_task(manager.handle_message(ws_b, {"id": msg["id"], "success": True, "data": {}}))
+        )
+
+    ws_a.send_json = AsyncMock(side_effect=fake_send_a)
+    ws_b.send_json = AsyncMock(side_effect=fake_send_b)
+
+    manager.active_connections = {ws_a, ws_b}
+    manager.connection_tokens = {ws_a: "tok-a", ws_b: "tok-b"}
+    manager.token_connections = {"tok-a": ws_a, "tok-b": ws_b}
+    manager.task_tokens = {"task-a": "tok-a", "task-b": "tok-b"}
+    manager.task_connections = {"task-a": ws_a, "task-b": ws_b}
+    manager.task_tabs = {"task-a": 101, "task-b": 102}
+    manager.closed_tasks.add("task-a")
+
+    adapter_a = ExtensionBrowserAdapter("task-a", manager)
+    adapter_a.is_running = True
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("backend.browser.security.validate_url_security", lambda u, resolve_dns=True: (True, "", u))
+        new_url = await adapter_a.reopen_tab("https://example.org/inbox")
+
+    assert new_url == "https://example.org/inbox"
+    assert manager.task_tabs["task-a"] == 201
+    assert manager.task_tabs["task-b"] == 102
+    assert manager.task_connections["task-a"] is ws_a
+    assert manager.task_connections["task-b"] is ws_b
+    assert "task-a" not in manager.closed_tasks
+
+    await adapter_a.stop()
+    assert any(sock == "ws_a" and m.get("type") == "release_task" for sock, m in sent_commands)
+    assert manager.task_tabs["task-b"] == 102
+    assert "task-a" not in manager.task_tabs
+
+
+def test_background_release_task_frees_mappings_without_closing_tab():
+    """Verify chrome_extension/background.js release_task cleans task state without closing the user's open tab."""
+    node_script = """
+    const fs = require('fs');
+    const vm = require('vm');
+    const bgSrc = fs.readFileSync('chrome_extension/background.js', 'utf8');
+
+    class MockWebSocket {
+      constructor() { this.readyState = 1; }
+      send() {}
+      close() {}
+    }
+    MockWebSocket.OPEN = 1;
+
+    let removedTabs = [];
+    let scriptCalls = [];
+    const mockChrome = {
+      tabs: {
+        get: async (id) => ({ id, url: 'https://mail.google.com/mail/u/0/#inbox', status: 'complete' }),
+        remove: async (id) => { removedTabs.push(id); },
+        sendMessage: async () => ({ success: true }),
+        onCreated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
+      windows: { get: async () => ({ state: 'normal' }), update: async () => {} },
+      scripting: { executeScript: async ({ target, args }) => { scriptCalls.push({ tabId: target.tabId, cmd: args[0] }); return []; } },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      runtime: { onMessage: { addListener: () => {} } },
+      alarms: { onAlarm: { addListener: () => {} }, create: () => {} },
+      storage: {
+        local: {
+          get: async () => ({ taskMappings: { 'task-rel': 77 }, extensionToken: 'tok' }),
+          set: async () => {},
+          remove: async () => {},
+        },
+      },
+    };
+    const ctx = vm.createContext({ chrome: mockChrome, WebSocket: MockWebSocket, console, setTimeout, clearTimeout });
+    vm.runInContext(bgSrc, ctx);
+    (async () => {
+      await new Promise(r => setTimeout(r, 40));
+      await ctx.handleBackendMessage({ id: 'rel-1', task_id: 'task-rel', type: 'release_task' });
+      if (removedTabs.length !== 0) { console.error('release_task must NOT close tab:', removedTabs); process.exit(1); }
+      const resp = await ctx.handleBackendMessage({ id: 'dom-1', task_id: 'task-rel', type: 'inspect_dom' });
+      if (resp && resp.success) { console.error('expected released task lookup to fail cleanly'); process.exit(2); }
+      process.exit(0);
+    })().catch((e) => { console.error(e); process.exit(3); });
+    """
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert res.returncode == 0, f"background.js release_task test failed:\n{res.stderr}\n{res.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_parse_interactive_elements_fails_fast_on_closed_tab_and_send_command_marks_closed():
+    """Verify send_command marks closed_tasks on tab-closed errors and parse_interactive_elements stops without retrying."""
+    from browser.extension_adapter import ExtensionManager, ExtensionBrowserAdapter
+
+    manager = ExtensionManager()
+    ws = MagicMock()
+    call_count = 0
+
+    async def fake_send_json(msg):
+        nonlocal call_count
+        call_count += 1
+        asyncio.get_running_loop().call_soon(
+            lambda: asyncio.create_task(manager.handle_message(ws, {
+                "id": msg["id"],
+                "success": False,
+                "error": "Chrome tab for task task-dead has been closed",
+            }))
+        )
+
+    ws.send_json = AsyncMock(side_effect=fake_send_json)
+    manager.active_connections = {ws}
+    manager.task_connections["task-dead"] = ws
+    manager.task_tabs["task-dead"] = 404
+
+    adapter = ExtensionBrowserAdapter("task-dead", manager)
+    adapter.is_running = True
+
+    info = await adapter.parse_interactive_elements()
+    assert call_count == 1
+    assert info["inspection_error"] is True
+    assert "closed" in info["inspection_error_reason"].lower()
+    assert "task-dead" in manager.closed_tasks
+    assert "task-dead" not in manager.user_closed_tasks
+    assert "task-dead" not in manager.task_tabs
+
+    # User-triggered tab_closed WS event marks user_closed_tasks too
+    manager.task_connections["task-user-dead"] = ws
+    manager.task_tabs["task-user-dead"] = 505
+    await manager.handle_message(ws, {"type": "tab_closed", "task_id": "task-user-dead"})
+    assert "task-user-dead" in manager.closed_tasks
+    assert "task-user-dead" in manager.user_closed_tasks
+
+
 

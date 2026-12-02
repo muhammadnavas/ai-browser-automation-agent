@@ -1708,30 +1708,229 @@
 
     // ── 4. Extract ──
     if (actType === "extract") {
+      const isExtractVisible = (el) => {
+        if (!el) return false;
+        if (el.isConnected === false) return false;
+        if (el.hidden === true) return false;
+        if (typeof el.closest === "function" && el.closest('[hidden], [aria-hidden="true"]')) {
+          return false;
+        }
+        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            try {
+              const cs = window.getComputedStyle(cur);
+              if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) {
+                return false;
+              }
+            } catch (_) {
+              break;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        if (typeof el.getBoundingClientRect === "function") {
+          const rect = el.getBoundingClientRect();
+          if (rect && (rect.width <= 0 || rect.height <= 0)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const readNodeText = (el) => {
+        if (!el) return "";
+        const inner = typeof el.innerText === "string" ? el.innerText.trim() : "";
+        if (inner) return inner;
+        return typeof el.textContent === "string" ? el.textContent.trim().replace(/\s+/g, " ") : "";
+      };
+
+      const readLeafAttrOrText = (el, attrs) => {
+        if (!el) return "";
+        if (typeof el.getAttribute === "function") {
+          for (const attr of attrs) {
+            const val = el.getAttribute(attr);
+            if (val && String(val).trim()) return String(val).trim();
+          }
+        }
+        return readNodeText(el);
+      };
+
       const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
-        .map((h) => h.innerText?.trim())
+        .filter(isExtractVisible)
+        .map((h) => readNodeText(h))
         .filter(Boolean);
       const paragraphs = Array.from(document.querySelectorAll("p"))
-        .map((p) => p.innerText?.trim())
+        .filter(isExtractVisible)
+        .map((p) => readNodeText(p))
         .filter(Boolean)
         .slice(0, 30);
-      const tables = Array.from(document.querySelectorAll("table")).map((t, tIdx) => {
-        const rows = Array.from(t.querySelectorAll("tr")).map((tr) =>
-          Array.from(tr.querySelectorAll("th, td")).map((c) => c.innerText?.trim())
-        );
-        return { table_index: tIdx, rows: rows.slice(0, 20) };
+      const tables = Array.from(document.querySelectorAll("table, [role='table'], [role='grid']"))
+        .filter(isExtractVisible)
+        .map((t, tIdx) => {
+          const rows = Array.from(t.querySelectorAll("tr, [role='row']"))
+            .filter(isExtractVisible)
+            .map((tr) =>
+              Array.from(tr.querySelectorAll("th, td, [role='gridcell'], [role='cell']")).map((c) => readNodeText(c))
+            )
+            .filter((cells) => cells.some(Boolean));
+          return { table_index: tIdx, rows: rows.slice(0, 25) };
+        });
+
+      // ── Email / Webmail row extraction ──
+      const candidateEmailRows = Array.from(document.querySelectorAll(
+        'tr.zA, [role="row"].zA, table[role="grid"] tr[role="row"], [role="main"] [role="row"], div[role="row"], [data-convid], [role="main"] [role="option"]'
+      ));
+      const visibleCandidateRows = candidateEmailRows.filter(isExtractVisible);
+      const rowPool = visibleCandidateRows.length > 0 ? visibleCandidateRows : candidateEmailRows;
+
+      const emailRows = rowPool.filter((r) => {
+        const hasSender = Boolean(r.querySelector('span.zF, span.yP, span.bA4, span[email], span[name], .yX, [email], [data-testid*="sender" i], [class*="sender" i], [class*="from" i]'));
+        const hasSubject = Boolean(r.querySelector('span.bog, span.bqe, .y6, [data-thread-id], [data-testid*="subject" i], [class*="subject" i]'));
+        return hasSender || hasSubject;
       });
+
+      const emails = emailRows
+        .map((row) => {
+          // Prefer leaf sender elements carrying explicit name/email attributes before wrapper spans (like .bA4)
+          const emailAttrEl = row.querySelector('span.zF[email], span.yP[email], span[email], [email], [data-hovercard-id]');
+          const senderLeafEl = row.querySelector(
+            'span.zF, span.yP, span[name]:not(.afn), span[email], [data-hovercard-id], [data-testid*="sender" i], [class*="sender" i], [class*="from" i]'
+          ) || row.querySelector('span.bA4, .yX span:not(.afn), .yX, [role="gridcell"]:nth-child(4)');
+
+          let senderName = readLeafAttrOrText(senderLeafEl, ["name", "aria-label"]);
+          if (!senderName && senderLeafEl !== emailAttrEl) {
+            senderName = readLeafAttrOrText(emailAttrEl, ["name", "aria-label"]);
+          }
+          if (!senderName) {
+            const fallbackSenderCell = row.querySelector('span.bA4, .yX span:not(.afn)');
+            senderName = readLeafAttrOrText(fallbackSenderCell, ["name", "aria-label"]);
+          }
+          if (!senderName) {
+            const fallbackCell = row.querySelector('.yX, [role="gridcell"]:nth-child(4)');
+            if (fallbackCell) {
+              senderName = (typeof fallbackCell.getAttribute === "function" && (fallbackCell.getAttribute("name") || fallbackCell.getAttribute("aria-label")))
+                || (typeof fallbackCell.innerText === "string" ? fallbackCell.innerText.trim() : "");
+            }
+          }
+          const senderEmail = (
+            (emailAttrEl && typeof emailAttrEl.getAttribute === "function"
+              ? (emailAttrEl.getAttribute("email") || emailAttrEl.getAttribute("data-hovercard-id") || "")
+              : "")
+            || (senderLeafEl && typeof senderLeafEl.getAttribute === "function"
+              ? (senderLeafEl.getAttribute("email") || senderLeafEl.getAttribute("data-hovercard-id") || "")
+              : "")
+          ).trim();
+
+          const subjectEl = row.querySelector(
+            'span.bog, span.bqe, .y6 span[data-thread-id], .y6 span, .y6, [data-testid*="subject" i], [class*="subject" i]'
+          );
+          const subjectText = readNodeText(subjectEl);
+
+          const snippetEl = row.querySelector('span.y2, [data-testid*="snippet" i], [class*="snippet" i]');
+          const snippetText = readNodeText(snippetEl).replace(/^[-–—\s]+/, "");
+
+          let dateEl = row.querySelector(
+            'td.xW span, [role="gridcell"].xW span, td.xW, [role="gridcell"].xW, time[datetime], time, [data-testid*="date" i], [data-testid*="time" i], [role="gridcell"]:last-child'
+          );
+          let dateText = readLeafAttrOrText(dateEl, ["title", "aria-label", "datetime"]);
+          if (!dateText && typeof row.querySelectorAll === "function") {
+            const cells = Array.from(row.querySelectorAll('td, [role="gridcell"], [role="cell"]'));
+            for (let ci = cells.length - 1; ci >= 0; ci--) {
+              const candidateText = readLeafAttrOrText(cells[ci], ["title", "aria-label"]);
+              if (candidateText && candidateText !== senderName && candidateText !== subjectText) {
+                dateText = candidateText;
+                break;
+              }
+            }
+          }
+
+          const resolvedSender = senderName || senderEmail || "";
+          return {
+            sender: resolvedSender,
+            sender_name: resolvedSender,
+            sender_email: senderEmail,
+            subject: subjectText || "",
+            snippet: snippetText,
+            date: dateText,
+            date_time: dateText,
+            timestamp: dateText,
+            unread: row.classList?.contains?.("zE") || Boolean(row.querySelector?.(".zE")),
+          };
+        })
+        .filter((e) => e.sender || e.subject || e.date || e.snippet)
+        .slice(0, 25);
+
+      // ── Opened individual email message body extraction ──
+      // When inside an opened thread/message view (Gmail, Outlook, Yahoo, Proton, or generic),
+      // capture full visible sender, subject, timestamp, and message body text without clicking anything.
+      let openedEmail = null;
+      const visibleBodyNodes = Array.from(document.querySelectorAll(
+        '.a3s.aiL, .a3s, div[data-message-id] .ii.gt, [aria-label*="Message body" i], [data-testid*="message-body" i], [class*="message-body" i], [class*="ReadingPane" i] [role="document"]'
+      )).filter(isExtractVisible);
+      const uniqueBodyNodes = visibleBodyNodes.filter(
+        (node) => !visibleBodyNodes.some((other) => other !== node && other.contains?.(node))
+      );
+      const bodyChunks = uniqueBodyNodes
+        .map((n) => readNodeText(n))
+        .filter((t) => Boolean(t && t.length > 0));
+      const fullBodyText = bodyChunks.join("\n\n").slice(0, 12000).trim();
+      if (fullBodyText) {
+        const subjectHeaderEl = document.querySelector(
+          'h2.hP, [data-thread-perm-id], [data-testid*="subject" i], [role="main"] h2, [role="main"] h1'
+        );
+        const senderHeaderEl = document.querySelector(
+          'span.gD, [data-message-id] span[email], [data-message-id] [name], [aria-label*="From" i] span, [data-testid*="sender" i]'
+        );
+        const dateHeaderEl = document.querySelector(
+          'span.g3, [data-message-id] span[title], [role="main"] time, [data-testid*="date" i], [data-testid*="time" i]'
+        );
+        const openSenderEmail = (
+          senderHeaderEl && typeof senderHeaderEl.getAttribute === "function"
+            ? (senderHeaderEl.getAttribute("email") || senderHeaderEl.getAttribute("data-hovercard-id") || "")
+            : ""
+        ).trim();
+        const openSenderName = readLeafAttrOrText(senderHeaderEl, ["name", "aria-label"]) || openSenderEmail;
+        const openSubject = readNodeText(subjectHeaderEl);
+        const openDate = readLeafAttrOrText(dateHeaderEl, ["title", "aria-label", "datetime"]);
+        openedEmail = {
+          sender: openSenderName,
+          sender_name: openSenderName,
+          sender_email: openSenderEmail,
+          subject: openSubject,
+          date: openDate,
+          date_time: openDate,
+          timestamp: openDate,
+          body: fullBodyText,
+          body_length: fullBodyText.length,
+        };
+      }
+
+      const finalParagraphs = paragraphs.length > 0
+        ? paragraphs
+        : (openedEmail && openedEmail.body
+            ? openedEmail.body.split(/\n+/).map((l) => l.trim()).filter(Boolean).slice(0, 30)
+            : []);
 
       const extracted = {
         title: document.title,
         url: window.location.href,
         headings: headings,
-        paragraphs: paragraphs,
+        paragraphs: finalParagraphs,
         tables: tables,
       };
+      if (emails.length > 0) {
+        extracted.emails = emails;
+      }
+      if (openedEmail) {
+        extracted.opened_email = openedEmail;
+      }
+
+      const emailDesc = emails.length ? `, ${emails.length} emails` : "";
+      const bodyDesc = openedEmail ? `, opened email body (${openedEmail.body_length} chars)` : "";
       return {
         success: true,
-        description: `Extracted page data (${headings.length} headings, ${paragraphs.length} paragraphs)`,
+        description: `Extracted page data (${headings.length} headings, ${finalParagraphs.length} paragraphs${emailDesc}${bodyDesc})`,
         extracted_data: extracted,
       };
     }
@@ -1942,12 +2141,12 @@
       }
 
       // A Google Drive "+ New" button click opens a dynamic menu: wait briefly for the menu to mount
-      if (location.hostname.includes("drive.google.com") && /^(new|\+ new|\+new)$/i.test((action.text || el.innerText || "").trim())) {
+      if ((location.hostname || "").includes("drive.google.com") && /^(new|\+ new|\+new)$/i.test((action.text || el.innerText || "").trim())) {
         await new Promise((r) => setTimeout(r, 500));
       }
 
       // A Google Drive "New folder" or "Rename" menu item opens a modal dialog: wait briefly for it to mount
-      if (location.hostname.includes("drive.google.com") && /new folder|create folder|rename/i.test((action.text || el.innerText || "").trim())) {
+      if ((location.hostname || "").includes("drive.google.com") && /new folder|create folder|rename/i.test((action.text || el.innerText || "").trim())) {
         await new Promise((r) => setTimeout(r, 600));
       }
 
@@ -2325,7 +2524,7 @@
           target.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
 
           // On Google Drive (e.g. "New folder" dialog), also click the "Create" button directly
-          if (location.hostname.includes("drive.google.com")) {
+          if ((location.hostname || "").includes("drive.google.com")) {
             const dialog = target.closest('[role="dialog"], dialog, .modal-dialog') || document.querySelector('[role="dialog"]');
             if (dialog) {
               const createBtn = Array.from(dialog.querySelectorAll('button, div[role="button"], span[role="button"]')).find(b => {

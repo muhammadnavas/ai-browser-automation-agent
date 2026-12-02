@@ -289,6 +289,169 @@ async def test_navigation_verified_when_model_unavailable(tm, mock_controller, m
     assert "verification model is unavailable" not in msg.lower()
 
 
+@pytest.mark.asyncio
+async def test_navigation_with_negated_interaction_do_not_click(tm, mock_controller, mock_planner_no_llm):
+    """
+    Verify navigation passes deterministically when goal contains negated click instructions
+    like 'Do not click anything'.
+    """
+    mock_controller.current_url = "https://www.wikipedia.org/"
+    mock_controller.parse_interactive_elements = AsyncMock(return_value={
+        "url": "https://www.wikipedia.org/",
+        "title": "Wikipedia",
+        "page_text": "Wikipedia The Free Encyclopedia",
+        "headings": ["Wikipedia"],
+        "elements": [],
+    })
+    task = TaskResponse(
+        task_id="task_nav_neg_1",
+        goal="Open https://www.wikipedia.org in a new browser tab. Wait until the page loads. Tell me the page title and the current URL. Do not click anything.",
+        status=TaskStatus.RUNNING,
+        created_at=100.0,
+        updated_at=100.0,
+        context=TaskContext(),
+    )
+    task.steps.append(AgentStep(
+        step_number=1,
+        action=ActionType.NAVIGATE,
+        description="Navigated to https://www.wikipedia.org",
+        url="https://www.wikipedia.org",
+    ))
+
+    verified, msg = await tm._verify_goal_completion(
+        mock_controller, task, mock_planner_no_llm, []
+    )
+
+    assert verified is True
+    assert "Outcome verified" in msg
+    assert "https://www.wikipedia.org" in msg
+    assert "Wikipedia" in msg
+
+
+@pytest.mark.asyncio
+async def test_navigation_with_negated_interaction_dont_click(tm, mock_controller, mock_planner_no_llm):
+    """
+    Verify navigation passes deterministically when goal contains contraction 'Don't click anything'.
+    """
+    mock_controller.current_url = "https://www.wikipedia.org/"
+    mock_controller.parse_interactive_elements = AsyncMock(return_value={
+        "url": "https://www.wikipedia.org/",
+        "title": "Wikipedia",
+        "page_text": "Wikipedia The Free Encyclopedia",
+        "headings": ["Wikipedia"],
+        "elements": [],
+    })
+    task = TaskResponse(
+        task_id="task_nav_neg_2",
+        goal="Open https://www.wikipedia.org and wait for page to load. Don't click anything.",
+        status=TaskStatus.RUNNING,
+        created_at=100.0,
+        updated_at=100.0,
+        context=TaskContext(),
+    )
+    task.steps.append(AgentStep(
+        step_number=1,
+        action=ActionType.NAVIGATE,
+        description="Navigated to https://www.wikipedia.org",
+        url="https://www.wikipedia.org",
+    ))
+
+    verified, msg = await tm._verify_goal_completion(
+        mock_controller, task, mock_planner_no_llm, []
+    )
+
+    assert verified is True
+    assert "Outcome verified" in msg
+    assert "https://www.wikipedia.org" in msg
+
+
+@pytest.mark.asyncio
+async def test_genuine_click_login_requires_interaction_evidence(tm, mock_controller, mock_planner_no_llm):
+    """
+    Verify a genuine interactive task ('Click the login button') does NOT pass
+    as navigation-only even if the site navigated to the target URL.
+    """
+    task = TaskResponse(
+        task_id="task_click_login",
+        goal="Go to https://example.com and click the login button",
+        status=TaskStatus.RUNNING,
+        created_at=100.0,
+        updated_at=100.0,
+        context=TaskContext(),
+    )
+    task.steps.append(AgentStep(
+        step_number=1,
+        action=ActionType.NAVIGATE,
+        description="Navigated to https://example.com",
+        url="https://example.com",
+    ))
+
+    verified, msg = await tm._verify_goal_completion(
+        mock_controller, task, mock_planner_no_llm, []
+    )
+
+    assert verified is False
+    assert "Outcome unverified" in msg
+
+
+@pytest.mark.asyncio
+async def test_click_and_then_do_not_click_requires_interaction_evidence(tm, mock_controller, mock_planner_no_llm):
+    """
+    Verify a task that says 'Click and then do not click anything else' does NOT
+    incorrectly become navigation-only because it has an affirmative 'click' instruction.
+    """
+    task = TaskResponse(
+        task_id="task_click_then_stop",
+        goal="Go to https://example.com, click the button, and then do not click anything else",
+        status=TaskStatus.RUNNING,
+        created_at=100.0,
+        updated_at=100.0,
+        context=TaskContext(),
+    )
+    task.steps.append(AgentStep(
+        step_number=1,
+        action=ActionType.NAVIGATE,
+        description="Navigated to https://example.com",
+        url="https://example.com",
+    ))
+
+    verified, msg = await tm._verify_goal_completion(
+        mock_controller, task, mock_planner_no_llm, []
+    )
+
+    assert verified is False
+    assert "Outcome unverified" in msg
+
+
+def test_extract_affirmative_interactive_words_unit():
+    """Unit test for _extract_affirmative_interactive_words covering various negation and affirmative patterns."""
+    extract = TaskManager._extract_affirmative_interactive_words
+
+    # Negated clicks -> empty set
+    assert extract("Open https://www.wikipedia.org in a new tab. Do not click anything.") == set()
+    assert extract("Open https://www.wikipedia.org. Don't click anything.") == set()
+    assert extract("Go to https://example.com without clicking anything.") == set()
+    assert extract("Navigate to https://example.com and never click the banner.") == set()
+    assert extract("Visit https://example.com, refrain from clicking or submitting.") == set()
+    assert extract("Open https://example.com and avoid clicking any links.") == set()
+
+    # Affirmative interactive words
+    assert "click" in extract("Click the login button")
+    assert "click" in extract("Go to https://example.com and click the link")
+    assert "fill" in extract("Fill the registration form")
+    assert "submit" in extract("Submit the application")
+    assert "upload" in extract("Upload the resume")
+    assert "send" in extract("Send the email")
+    assert "buy" in extract("Buy 2 tickets")
+
+    # Mixed affirmative + negated
+    res = extract("Go to https://example.com, click the button, and then do not click anything else")
+    assert "click" in res
+
+    # URL path masking (e.g. /search in URL should not trigger 'search' action word)
+    assert extract("Open https://example.com/search and make sure the page loads", "https://example.com/search") == set()
+
+
 # ===========================================================================
 # 2. Successful Extraction / Summary when Model is Unavailable
 # ===========================================================================

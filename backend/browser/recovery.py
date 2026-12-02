@@ -338,6 +338,11 @@ def classify_browser_error(error: Any) -> str:
     """
     message = str(error or "").lower()
     if any(token in message for token in (
+        "has been closed", "was closed", "no chrome tab registered",
+        "chrome tab for task", "tab was closed",
+    )):
+        return "tab_closed"
+    if any(token in message for token in (
         "extension disconnected", "websocket", "connection closed",
         "connection reset", "failed to fetch", "failed to connect",
     )):
